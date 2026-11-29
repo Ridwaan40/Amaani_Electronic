@@ -37,18 +37,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     }
 }
 
-// Search and filter
+// Search, filter & pagination
 $search = trim($_GET['q'] ?? '');
-$limit = intval($_GET['limit'] ?? 25);
-if ($limit <= 0) $limit = 25;
+$limit  = intval($_GET['limit'] ?? 10);
+if ($limit <= 0) $limit = 10;
+$page   = max(1, intval($_GET['page'] ?? 1));
 
-$sql = "SELECT * FROM products WHERE 1=1";
+$whereSql = "WHERE 1=1";
 if (!empty($search)) {
-    $sql .= " AND (name LIKE " . $pdo->quote("%$search%") . " OR code LIKE " . $pdo->quote("%$search%") . " OR category LIKE " . $pdo->quote("%$search%") . " OR supplier LIKE " . $pdo->quote("%$search%") . ")";
+    $qQuoted = $pdo->quote("%$search%");
+    $whereSql .= " AND (name LIKE $qQuoted OR code LIKE $qQuoted OR category LIKE $qQuoted OR supplier LIKE $qQuoted)";
 }
-$sql .= " ORDER BY id DESC LIMIT $limit";
+
+$filteredCount = intval($pdo->query("SELECT COUNT(*) FROM products $whereSql")->fetchColumn());
+$totalPages    = max(1, (int) ceil($filteredCount / $limit));
+if ($page > $totalPages) $page = $totalPages;
+$offset = ($page - 1) * $limit;
+
+$sql      = "SELECT * FROM products $whereSql ORDER BY id DESC LIMIT $limit OFFSET $offset";
 $products = $pdo->query($sql)->fetchAll();
-$totalCount = $pdo->query("SELECT COUNT(*) FROM products")->fetchColumn();
+$totalCount = intval($pdo->query("SELECT COUNT(*) FROM products")->fetchColumn());
 
 // Fetch active Categories and Sub Categories for Edit Modal dropdown
 $categoriesList = $pdo->query("SELECT name FROM categories WHERE status = 'Active' ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
@@ -108,6 +116,7 @@ try {
     <div class="bg-white rounded-2xl border border-slate-200/80 p-3 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-3">
         <!-- Search & Filter -->
         <form method="GET" class="flex items-center gap-2 w-full sm:w-auto">
+            <input type="hidden" name="limit" value="<?= $limit ?>">
             <div class="w-8 h-8 rounded-xl bg-emerald-500 text-white flex items-center justify-center shrink-0 shadow-xs">
                 <i data-lucide="filter" class="w-4 h-4"></i>
             </div>
@@ -288,9 +297,53 @@ try {
                 </tbody>
             </table>
         </div>
-        <div class="p-3 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500 font-medium">
-            <span>Showing <?= count($products) ?> of <?= $totalCount ?> total inventory items</span>
-            <span class="font-bold">AMAANI ELECTRONICS ERP</span>
+        <div class="p-4 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 font-medium">
+            <div>
+                <?php
+                $startItem = $filteredCount > 0 ? $offset + 1 : 0;
+                $endItem   = min($offset + $limit, $filteredCount);
+                ?>
+                Showing <span class="font-bold text-slate-700"><?= $startItem ?></span> to <span class="font-bold text-slate-700"><?= $endItem ?></span> of <span class="font-bold text-slate-700"><?= $filteredCount ?></span> entries<?= !empty($search) ? " (filtered from $totalCount total)" : '' ?>
+            </div>
+
+            <?php if ($totalPages > 1): ?>
+            <div class="inline-flex items-center gap-1 flex-wrap">
+                <?php
+                $baseQuery = 'limit=' . $limit . (!empty($search) ? '&q=' . urlencode($search) : '');
+                $winStart  = max(1, $page - 2);
+                $winEnd    = min($totalPages, $winStart + 4);
+                $winStart  = max(1, $winEnd - 4);
+                ?>
+                <a href="?page=<?= max(1, $page - 1) ?>&<?= $baseQuery ?>"
+                   class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 font-bold hover:bg-slate-100 <?= $page <= 1 ? 'pointer-events-none opacity-50' : '' ?>">
+                    Previous
+                </a>
+
+                <?php if ($winStart > 1): ?>
+                    <a href="?page=1&<?= $baseQuery ?>" class="px-3 py-1.5 rounded-lg font-bold bg-slate-500 text-white hover:bg-slate-600">1</a>
+                    <?php if ($winStart > 2): ?><span class="px-1.5 text-slate-400 font-bold">...</span><?php endif; ?>
+                <?php endif; ?>
+
+                <?php for ($pg = $winStart; $pg <= $winEnd; $pg++): ?>
+                    <a href="?page=<?= $pg ?>&<?= $baseQuery ?>"
+                       class="px-3 py-1.5 rounded-lg font-bold <?= $pg === $page ? 'bg-red-600 text-white shadow-xs' : 'bg-slate-500 text-white hover:bg-slate-600' ?>">
+                        <?= $pg ?>
+                    </a>
+                <?php endfor; ?>
+
+                <?php if ($winEnd < $totalPages): ?>
+                    <?php if ($winEnd < $totalPages - 1): ?><span class="px-1.5 text-slate-400 font-bold">...</span><?php endif; ?>
+                    <a href="?page=<?= $totalPages ?>&<?= $baseQuery ?>" class="px-3 py-1.5 rounded-lg font-bold bg-slate-500 text-white hover:bg-slate-600"><?= $totalPages ?></a>
+                <?php endif; ?>
+
+                <a href="?page=<?= min($totalPages, $page + 1) ?>&<?= $baseQuery ?>"
+                   class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 font-bold hover:bg-slate-100 <?= $page >= $totalPages ? 'pointer-events-none opacity-50' : '' ?>">
+                    Next
+                </a>
+            </div>
+            <?php else: ?>
+                <span class="font-bold">AMAANI ELECTRONICS ERP</span>
+            <?php endif; ?>
         </div>
     </div>
 </main>
