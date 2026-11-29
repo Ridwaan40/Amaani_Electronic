@@ -657,7 +657,7 @@ foreach ($items as $it) {
             <div style="display:flex; align-items:flex-start; gap:12px;">
                 <img src="assets/images/amaani-logo.jpg" alt="Logo" style="height:52px; width:auto; object-fit:contain;">
                 <div>
-                    <div style="font-size:17px; font-weight:900; color:#c00000; letter-spacing:1px; text-transform:uppercase; line-height:1.2;">CAALAMI ELECTRONICS</div>
+                    <div style="font-size:17px; font-weight:900; color:#c00000; letter-spacing:1px; text-transform:uppercase; line-height:1.2;">AMAANI ELECTRONICS</div>
                     <div style="font-size:11px; color:#475569; font-weight:500; margin-top:2px;">Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</div>
                     <div style="font-size:10px; color:#64748b; margin-top:1px;">Sisibta, Borama, Somaliland</div>
                     <div style="font-size:10px; color:#64748b; margin-top:1px;">Tel: 634547497</div>
@@ -665,7 +665,7 @@ foreach ($items as $it) {
             </div>
             <!-- Right: INVOICE title + details -->
             <div style="text-align:right;">
-                <div style="font-size:26px; font-weight:900; color:#c00000; letter-spacing:3px; text-transform:uppercase; line-height:1;">INVOICE</div>
+                <div style="font-size:28px; font-weight:900; color:#c00000; letter-spacing:4px; text-transform:uppercase; line-height:1; font-style:italic;">INVOICE</div>
                 <div style="font-size:11px; color:#475569; margin-top:6px; line-height:1.7;">
                     <div><span style="font-weight:700;">Invoice #:</span> <span id="print-inv-num">1</span></div>
                     <div><span style="font-weight:700;">Date:</span> <span id="print-inv-date">10/10/2026</span></div>
@@ -750,7 +750,7 @@ foreach ($items as $it) {
         <!-- ── FOOTER ── -->
         <div style="border-top:2px solid #c00000; margin-top:20px; padding-top:10px; text-align:center; font-size:10px; color:#64748b; line-height:1.8;">
             <div>
-                <span style="font-weight:900; color:#c00000;">CAALAMI ELECTRONICS</span>
+                <span style="font-weight:900; color:#c00000;">AMAANI ELECTRONICS</span>
                 &nbsp;•&nbsp;
                 <em>Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</em>
             </div>
