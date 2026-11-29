@@ -187,16 +187,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 </div>
             </div>
 
-            <!-- Row 3: Wholesale, Cost, Supplier -->
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div>
-                    <label class="block text-xs font-bold text-slate-700 mb-1">Wholesale Price ($)</label>
-                    <div class="relative">
-                        <span class="absolute left-3 top-2 text-slate-400 font-bold text-xs">$</span>
-                        <input type="number" step="0.01" id="p-wholesale-price" placeholder="0.00" value="0.00"
-                               class="w-full pl-7 pr-3 py-2 rounded-xl border border-slate-200 text-xs font-black text-blue-600 outline-none focus:border-red-600">
-                    </div>
-                </div>
+            <!-- Row 3: Cost, Supplier -->
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                     <label class="block text-xs font-black text-slate-800 mb-1">Avg Cost / Purchase Price ($) <span class="text-amber-600 text-[10px] font-semibold">(Qiimaha soo iibsiga)</span></label>
                     <div class="relative">
@@ -273,7 +265,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         <th class="py-3 px-3">Unit</th>
                         <th class="py-3 px-3 text-center">Qty</th>
                         <th class="py-3 px-3 text-right font-black text-slate-800">Avg Cost ⇅ ($)</th>
-                        <th class="py-3 px-3 text-right text-blue-600">Wholesale ($)</th>
                         <th class="py-3 px-3 text-right text-emerald-700 font-extrabold">Retail ($)</th>
                         <th class="py-3 px-3">Supplier</th>
                         <th class="py-3 px-3 text-center">Action</th>
@@ -498,7 +489,7 @@ function addProductToQueue() {
         unit: document.getElementById('p-unit').value,
         qty: parseInt(document.getElementById('p-qty').value) || 1,
         retail_price: retail,
-        wholesale_price: parseFloat(document.getElementById('p-wholesale-price').value) || 0,
+        wholesale_price: 0,
         last_price: parseFloat(document.getElementById('p-last-price').value) || 0,
         prev_price: 0, prev_wholesale: 0,
         supplier: document.getElementById('p-supplier').value.trim(),
@@ -533,7 +524,6 @@ function renderQueueTable() {
             <td class="py-2.5 px-3 text-slate-600">${escHtml(p.unit)}</td>
             <td class="py-2.5 px-3 text-center font-bold">${p.qty}</td>
             <td class="py-2.5 px-3 text-right font-mono text-slate-400 text-[11px]">$${(p.last_price||0).toFixed(2)}</td>
-            <td class="py-2.5 px-3 text-right font-mono text-blue-500 text-[11px]">$${(p.wholesale_price||0).toFixed(2)}</td>
             <td class="py-2.5 px-3 text-right font-black text-emerald-600">$${p.retail_price.toFixed(2)}</td>
             <td class="py-2.5 px-3 text-slate-500 text-[11px]">${escHtml(p.supplier||'—')}</td>
             <td class="py-2.5 px-3 text-center">

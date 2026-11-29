@@ -373,6 +373,82 @@ function showToast(title, message, type = 'info') {
         setTimeout(() => toast.remove(), 300);
     }, 3500);
 }
+
+// ── Page Loading Animation (moving between pages) & Empty Text/Search Fields ──
+(function() {
+    const progressBar = document.getElementById('page-progress-bar');
+    const loader      = document.getElementById('page-transition-loader');
+
+    function startPageLoader() {
+        if (progressBar) {
+            progressBar.style.opacity = '1';
+            progressBar.style.width = '75%';
+        }
+        if (loader) {
+            loader.classList.add('active');
+        }
+    }
+
+    function finishPageLoader() {
+        if (progressBar) {
+            progressBar.style.width = '100%';
+            setTimeout(() => {
+                progressBar.style.opacity = '0';
+                setTimeout(() => { progressBar.style.width = '0%'; }, 200);
+            }, 150);
+        }
+        if (loader) {
+            loader.classList.remove('active');
+        }
+    }
+
+    function clearAutofilledTextAndSearch() {
+        const params = new URLSearchParams(window.location.search);
+        document.querySelectorAll('input[type="text"], input[type="search"]').forEach(el => {
+            el.setAttribute('autocomplete', 'off');
+            if (el.readOnly || el.disabled) return;
+            // Keep value only if explicitly provided in URL query string (active search/filter) or server-side edit form defaultValue
+            if (el.name && params.has(el.name) && params.get(el.name) !== '') return;
+            if (el.defaultValue && el.defaultValue.trim() !== '') return;
+            el.value = '';
+        });
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        finishPageLoader();
+        clearAutofilledTextAndSearch();
+    });
+
+    window.addEventListener('pageshow', (e) => {
+        finishPageLoader();
+        if (e.persisted) clearAutofilledTextAndSearch();
+    });
+
+    // Trigger loader on internal link navigation
+    document.addEventListener('click', (e) => {
+        const link = e.target.closest('a[href]');
+        if (!link) return;
+        const href = link.getAttribute('href') || '';
+        if (
+            href === '' ||
+            href.startsWith('#') ||
+            href.startsWith('javascript:') ||
+            link.target === '_blank' ||
+            link.hasAttribute('download') ||
+            e.ctrlKey || e.metaKey || e.shiftKey || e.altKey
+        ) {
+            return;
+        }
+        startPageLoader();
+    });
+
+    // Trigger loader on standard form submissions (skip JS-intercepted forms)
+    document.addEventListener('submit', (e) => {
+        const form = e.target;
+        if (!form || form.hasAttribute('onsubmit') || form.id === 'payment-form') return;
+        startPageLoader();
+    });
+})();
 </script>
 </body>
 </html>

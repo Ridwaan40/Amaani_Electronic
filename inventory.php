@@ -529,14 +529,10 @@ try {
                 </div>
             </div>
 
-            <div class="grid grid-cols-3 gap-3">
+            <div class="grid grid-cols-2 gap-3">
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1">Avg Cost / Purchase ($)</label>
                     <input type="number" step="0.01" name="last_price" id="edit-last-price" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none focus:border-red-600">
-                </div>
-                <div>
-                    <label class="block text-xs font-bold text-slate-700 mb-1">Wholesale Price ($)</label>
-                    <input type="number" step="0.01" name="wholesale_price" id="edit-wholesale-price" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-blue-600 outline-none focus:border-red-600">
                 </div>
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1">Retail Selling Price ($)</label>

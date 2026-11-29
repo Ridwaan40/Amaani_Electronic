@@ -277,37 +277,25 @@ foreach ($items as $it) {
                                     <span class="text-[9px] opacity-70">⇅</span>
                                 </div>
                             </th>
-                            <th class="py-3 px-3 text-right cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(7)">
-                                <div class="flex items-center justify-end gap-1">
-                                    <span>PREV WHOLESALE</span>
-                                    <span class="text-[9px] opacity-70">⇅</span>
-                                </div>
-                            </th>
-                            <th class="py-3 px-3 text-right cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(8)">
-                                <div class="flex items-center justify-end gap-1">
-                                    <span>WHOLESALE PRICE</span>
-                                    <span class="text-[9px] opacity-70">⇅</span>
-                                </div>
-                            </th>
-                            <th class="py-3 px-3 text-center cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(9)">
+                            <th class="py-3 px-3 text-center cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(7)">
                                 <div class="flex items-center justify-center gap-1">
                                     <span>SALE TYPE</span>
                                     <span class="text-[9px] opacity-70">⇅</span>
                                 </div>
                             </th>
-                            <th class="py-3 px-4 text-right cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(10)">
+                            <th class="py-3 px-4 text-right cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(8)">
                                 <div class="flex items-center justify-end gap-1">
                                     <span>TOTAL PRICE</span>
                                     <span class="text-[9px] opacity-70">⇅</span>
                                 </div>
                             </th>
-                            <th class="py-3 px-4 cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(11)">
+                            <th class="py-3 px-4 cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(9)">
                                 <div class="flex items-center gap-1">
                                     <span>BRANCH</span>
                                     <span class="text-[9px] opacity-70">⇅</span>
                                 </div>
                             </th>
-                            <th class="py-3 px-3 cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(12)">
+                            <th class="py-3 px-3 cursor-pointer hover:bg-red-700 transition-colors" onclick="sortTable(10)">
                                 <div class="flex items-center gap-1">
                                     <span>TRANSACTION ID</span>
                                     <span class="text-[9px] opacity-70">⇅</span>
@@ -333,7 +321,7 @@ foreach ($items as $it) {
                     <tbody class="divide-y divide-slate-100 font-medium">
                         <?php if (empty($items)): ?>
                         <tr>
-                            <td colspan="16" class="py-12 text-center text-slate-400 font-bold">
+                            <td colspan="14" class="py-12 text-center text-slate-400 font-bold">
                                 No sales transactions matching your search criteria.
                             </td>
                         </tr>
@@ -400,19 +388,9 @@ foreach ($items as $it) {
                                 $<?= number_format($lastPrice, 2) ?>
                             </td>
 
-                            <!-- PREV WHOLESALE -->
-                            <td class="py-3 px-3 text-right text-slate-400 font-medium">
-                                $<?= number_format($prevWholesale, 2) ?>
-                            </td>
-
-                            <!-- WHOLESALE PRICE (Orange/Amber) -->
-                            <td class="py-3 px-3 text-right font-semibold text-amber-600">
-                                $<?= number_format($wholesalePrice, 2) ?>
-                            </td>
-
                             <!-- SALE TYPE (Pill) -->
                             <td class="py-3 px-3 text-center">
-                                <span class="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold <?= $saleType === 'Wholesale' ? 'bg-purple-50 text-purple-700 border border-purple-200' : 'bg-red-50 text-red-600 border border-red-200/60' ?>">
+                                <span class="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-red-50 text-red-600 border border-red-200/60">
                                     <?= htmlspecialchars($saleType) ?>
                                 </span>
                             </td>

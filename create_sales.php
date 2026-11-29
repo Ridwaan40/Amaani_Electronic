@@ -187,20 +187,16 @@ $branches = $pdo->query("SELECT * FROM branches ORDER BY id ASC")->fetchAll();
                 <!-- Hidden / Sync Sale Date -->
                 <input type="hidden" id="pos-form-sale-date" value="<?= date('Y-m-d') ?>">
 
-                <!-- Sale Pricing Type Buttons (Matching Screenshot) -->
+                <!-- Sale Pricing Type (Retail Only) -->
                 <div>
                     <label class="text-[11px] font-bold text-slate-700 flex items-center gap-1.5 mb-1.5">
                         <i data-lucide="tag" class="w-3.5 h-3.5 text-[#c00000]"></i>
                         <span>Sale Pricing Type</span>
                     </label>
-                    <div class="grid grid-cols-2 gap-2 text-xs">
-                        <button type="button" id="btn-retail" onclick="setSaleType('retail')" class="py-2 px-3 rounded-xl font-black text-xs bg-[#c00000] text-white shadow-xs cursor-pointer flex items-center justify-center gap-1.5 transition-all">
+                    <div class="text-xs">
+                        <button type="button" id="btn-retail" onclick="setSaleType('retail')" class="w-full py-2 px-3 rounded-xl font-black text-xs bg-[#c00000] text-white shadow-xs cursor-pointer flex items-center justify-center gap-1.5 transition-all">
                             <i data-lucide="store" class="w-4 h-4"></i>
                             <span>Retail Sale</span>
-                        </button>
-                        <button type="button" id="btn-wholesale" onclick="setSaleType('wholesale')" class="py-2 px-3 rounded-xl font-bold text-xs bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer flex items-center justify-center gap-1.5 transition-all">
-                            <i data-lucide="boxes" class="w-4 h-4"></i>
-                            <span>Whole Sale</span>
                         </button>
                     </div>
                 </div>
@@ -589,23 +585,16 @@ function setTodayDate() {
 }
 
 function setSaleType(type) {
-    pricingType = type;
+    pricingType = 'retail';
     const btnR = document.getElementById('btn-retail');
-    const btnW = document.getElementById('btn-wholesale');
     const headerPrice = document.getElementById('cart-header-price');
-    if (type === 'retail') {
-        btnR.className = 'py-2 px-3 rounded-xl font-black text-xs bg-[#c00000] text-white shadow-xs cursor-pointer flex items-center justify-center gap-1.5 transition-all';
-        btnW.className = 'py-2 px-3 rounded-xl font-bold text-xs bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer flex items-center justify-center gap-1.5 transition-all';
-        if (headerPrice) headerPrice.textContent = 'Retail Price($)';
-    } else {
-        btnW.className = 'py-2 px-3 rounded-xl font-black text-xs bg-slate-800 text-white shadow-xs cursor-pointer flex items-center justify-center gap-1.5 transition-all';
-        btnR.className = 'py-2 px-3 rounded-xl font-bold text-xs bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer flex items-center justify-center gap-1.5 transition-all';
-        if (headerPrice) headerPrice.textContent = 'Wholesale Price($)';
+    if (btnR) {
+        btnR.className = 'w-full py-2 px-3 rounded-xl font-black text-xs bg-[#c00000] text-white shadow-xs cursor-pointer flex items-center justify-center gap-1.5 transition-all';
     }
+    if (headerPrice) headerPrice.textContent = 'Retail Price($)';
 
-    // Update prices in cart to reflect pricing type
     cart.forEach(item => {
-        item.unitPrice = (pricingType === 'wholesale') ? (item.wholesalePrice || item.retailPrice) : item.retailPrice;
+        item.unitPrice = item.retailPrice;
     });
     renderCart();
 }

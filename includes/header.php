@@ -163,7 +163,91 @@ $currentPage = basename($_SERVER['PHP_SELF']);
             border-radius: 9999px;
         }
 
+        /* Sidebar Hover & Submenu Animations */
+        #main-sidebar nav a,
+        #main-sidebar nav button {
+            transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+                        background-color 0.22s ease,
+                        box-shadow 0.22s ease,
+                        color 0.22s ease;
+        }
+        #main-sidebar nav a:hover,
+        #main-sidebar nav button:hover {
+            transform: translateX(5px);
+            box-shadow: 0 4px 14px -4px rgba(220, 38, 38, 0.3);
+        }
+        #main-sidebar nav a:active,
+        #main-sidebar nav button:active {
+            transform: translateX(3px) scale(0.98);
+        }
+        #main-sidebar nav a svg,
+        #main-sidebar nav button svg {
+            transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), color 0.22s ease;
+        }
+        #main-sidebar nav a:hover svg,
+        #main-sidebar nav button:hover svg {
+            transform: scale(1.15);
+        }
+        @keyframes sidebarSubReveal {
+            from { opacity: 0; transform: translateY(-6px); }
+            to   { opacity: 1; transform: translateY(0); }
+        }
+        #main-sidebar nav div[id^="sub-"]:not(.hidden) {
+            animation: sidebarSubReveal 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        /* Page Transition & Loading Animation */
+        #page-progress-bar {
+            position: fixed;
+            top: 0;
+            left: 0;
+            height: 3px;
+            width: 0%;
+            background: linear-gradient(90deg, #c00000, #f59e0b, #dc2626);
+            z-index: 99999;
+            transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease;
+            pointer-events: none;
+        }
+        #page-transition-loader {
+            position: fixed;
+            inset: 0;
+            z-index: 99998;
+            background: rgba(248, 250, 252, 0.72);
+            backdrop-filter: blur(4px);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.2s ease;
+        }
+        #page-transition-loader.active {
+            opacity: 1;
+            pointer-events: auto;
+        }
+        .amaani-spinner {
+            width: 44px;
+            height: 44px;
+            border-radius: 9999px;
+            border: 3.5px solid #fee2e2;
+            border-top-color: #c00000;
+            animation: amaaniSpin 0.7s linear infinite;
+        }
+        @keyframes amaaniSpin {
+            to { transform: rotate(360deg); }
+        }
+        @keyframes pageFadeIn {
+            from { opacity: 0; transform: translateY(6px); }
+            to   { opacity: 1; transform: translateY(0); }
+        }
+        main {
+            animation: pageFadeIn 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
         @media print {
+            #page-progress-bar, #page-transition-loader { display: none !important; }
             body * {
                 visibility: hidden;
             }
@@ -182,4 +266,9 @@ $currentPage = basename($_SERVER['PHP_SELF']);
     </style>
 </head>
 <body class="bg-[#f8fafc] text-slate-800 min-h-screen antialiased selection:bg-[#c00000] selection:text-white">
+<div id="page-progress-bar"></div>
+<div id="page-transition-loader" aria-hidden="true">
+    <div class="amaani-spinner"></div>
+    <span class="text-xs font-black tracking-wider uppercase text-[#c00000]">Loading...</span>
+</div>
 <div class="min-h-screen flex w-full">
