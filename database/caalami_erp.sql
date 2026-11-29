@@ -108,7 +108,7 @@ CREATE TABLE `customers` (
   `created_at` date DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `code` (`code`)
-) ENGINE=InnoDB AUTO_INCREMENT=25 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=28 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -118,21 +118,16 @@ CREATE TABLE `customers` (
 LOCK TABLES `customers` WRITE;
 /*!40000 ALTER TABLE `customers` DISABLE KEYS */;
 INSERT INTO `customers` VALUES
-(1,'walk-in','Walk-In Customer','',20.00,'Boorama Branch','Boorama',NULL,'Admin','2026-11-22'),
 (5,'cust-04','SAMATAR ELECTRONICS','+252 63 4771234',0.00,'Boorama Branch','Boorama',NULL,'Admin','2026-11-22'),
-(6,'cust-05','GOLIS TELECOM','+252 63 4118899',0.00,'Boorama Branch','Boorama',NULL,'Admin','2026-11-22'),
-(9,'MC-005','SALIS OF 19/2/26','0634531454',0.00,'Boorama Branch','Boorama','-','Admin','2026-02-25'),
-(12,'MC-008','SALIS OF 19/FEB/26','0634531454',0.00,'Boorama Branch','Boorama','-','Admin','2026-02-25'),
-(13,'MC-009','SALIS OF 20/FEB/26','0634531454',0.00,'Boorama Branch','Boorama','-','Admin','2026-02-25'),
-(14,'MC-010','SALIS OF 20/FEB/26','0634531454',0.00,'Boorama Branch','Boorama','-','Admin','2026-02-25'),
-(15,'MC-011','SALIS OF 20/FEB/26','0634531454',0.00,'Boorama Branch','Boorama','-','Admin','2026-02-25'),
-(16,'MC-012','SALIS OF 20/FEB/26','0634531454',0.00,'Boorama Branch','Boorama','-','Admin','2026-02-25'),
 (19,'MC-015','DOOL DAAHIR','',0.00,'Boorama Branch','Boorama','-','Admin','2026-03-02'),
 (20,'MC-020','UMALKHAYR IBRAHIM','634568734',17.00,'Boorama Branch','BORAMA','','Admin','2026-11-23'),
 (21,'MC-021','Nuur aadan buraale','634500768',10.00,'Boorama Branch','BORAMA','','Ridwaan Admin','2026-11-25'),
 (22,'MC-022','raadiya','0634458536',12.00,'Boorama Branch','BORAMA','','Ridwaan Admin','2026-11-26'),
 (23,'MC-023','Hayaat Mohamed Cawaale','634555252',13.00,'Boorama Branch','BORAMA','','Ridwaan Admin','2026-11-26'),
-(24,'MC-024','khayre muuse','0637108616',0.00,'Boorama Branch','BORAMA','','Ridwaan Admin','2026-11-26');
+(24,'MC-024','khayre muuse','0637108616',0.00,'Boorama Branch','BORAMA','','Ridwaan Admin','2026-11-26'),
+(25,'MC-025','haruun camir geedan','634459065',26.00,'Boorama Branch','gab','','Ridwaan Admin','2026-11-27'),
+(26,'MC-026','MAXAMED JAAMAC','0634042338',20.00,'Boorama Branch','BORAMA','','Ridwaan Admin','2026-11-28'),
+(27,'MC-027','walking customer','632000000',0.00,'Boorama Branch','BORAMA','','Ridwaan Admin','2026-11-29');
 /*!40000 ALTER TABLE `customers` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -220,6 +215,42 @@ INSERT INTO `deliveries` VALUES
 UNLOCK TABLES;
 
 --
+-- Table structure for table `liabilities`
+--
+
+DROP TABLE IF EXISTS `liabilities`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `liabilities` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `supplier_id` int(11) DEFAULT NULL,
+  `supplier_name` varchar(150) NOT NULL,
+  `paid_amount` decimal(12,2) NOT NULL DEFAULT 0.00,
+  `discount` decimal(12,2) NOT NULL DEFAULT 0.00,
+  `previous_balance` decimal(12,2) NOT NULL DEFAULT 0.00,
+  `remaining_balance` decimal(12,2) NOT NULL DEFAULT 0.00,
+  `transaction_type` enum('Debit','Credit') NOT NULL DEFAULT 'Debit',
+  `liability_term` varchar(60) NOT NULL DEFAULT 'Short Term Liability',
+  `payment_account` varchar(100) NOT NULL DEFAULT 'Cash & Cash Equivalent',
+  `payment_date` date NOT NULL,
+  `description` text DEFAULT NULL,
+  `branch` varchar(100) NOT NULL DEFAULT 'Boorama Branch',
+  `created_user` varchar(100) NOT NULL DEFAULT 'Ridwaan',
+  `created_at` timestamp NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Dumping data for table `liabilities`
+--
+
+LOCK TABLES `liabilities` WRITE;
+/*!40000 ALTER TABLE `liabilities` DISABLE KEYS */;
+/*!40000 ALTER TABLE `liabilities` ENABLE KEYS */;
+UNLOCK TABLES;
+
+--
 -- Table structure for table `measurements`
 --
 
@@ -276,7 +307,7 @@ CREATE TABLE `payments` (
   PRIMARY KEY (`id`),
   KEY `sale_id` (`sale_id`),
   CONSTRAINT `payments_ibfk_1` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB AUTO_INCREMENT=17 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=21 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -288,7 +319,11 @@ LOCK TABLES `payments` WRITE;
 INSERT INTO `payments` VALUES
 (14,NULL,'REC-351',6.50,'Zaad Services',NULL,NULL,'2026-11-27 15:30:52','khayre muuse','0637108616','Return Credits',6.50,0.00,0.00,'Boorama Branch','Ridwaan Admin'),
 (15,11,'#11',3.00,'Cash On Hand','REF-617359','Initial payment at POS','2026-11-27 18:06:25',NULL,NULL,'Return Credits',0.00,0.00,0.00,'Boorama Branch','Ridwaan'),
-(16,12,'#12',8.00,'Cash On Hand','REF-449845','Initial payment at POS','2026-11-27 18:06:40',NULL,NULL,'Return Credits',0.00,0.00,0.00,'Boorama Branch','Ridwaan');
+(16,12,'#12',8.00,'Cash On Hand','REF-449845','Initial payment at POS','2026-11-27 18:06:40',NULL,NULL,'Return Credits',0.00,0.00,0.00,'Boorama Branch','Ridwaan'),
+(17,13,'#13',2.50,'Cash On Hand','REF-303907','Initial payment at POS','2026-11-28 14:46:14',NULL,NULL,'Return Credits',0.00,0.00,0.00,'Boorama Branch','Ridwaan'),
+(18,14,'#14',1.00,'Cash On Hand','REF-874612','Initial payment at POS','2026-11-28 15:23:01',NULL,NULL,'Return Credits',0.00,0.00,0.00,'Boorama Branch','Ridwaan'),
+(19,15,'#15',9.00,'Cash On Hand','REF-334694','Initial payment at POS','2026-11-29 09:26:00',NULL,NULL,'Return Credits',0.00,0.00,0.00,'Boorama Branch','Ridwaan'),
+(20,16,'#16',8.50,'Cash On Hand','REF-120034','Initial payment at POS','2026-11-29 09:26:18',NULL,NULL,'Return Credits',0.00,0.00,0.00,'Boorama Branch','Ridwaan');
 /*!40000 ALTER TABLE `payments` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -357,7 +392,7 @@ CREATE TABLE `products` (
   `notes` text DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `code` (`code`)
-) ENGINE=InnoDB AUTO_INCREMENT=50 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=58 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -367,29 +402,37 @@ CREATE TABLE `products` (
 LOCK TABLES `products` WRITE;
 /*!40000 ALTER TABLE `products` DISABLE KEYS */;
 INSERT INTO `products` VALUES
-(27,'SUPERX-398','SUPER X GLASS','GLASS','GLASS','GLASS','','',1.00,0.00,54,5,'📱','Pcs',0.00,0.00,0.00,'Socdaal mobile accessories','Ridwaan','2026-11-22','',NULL),
+(27,'SUPERX-398','SUPER X GLASS','GLASS','GLASS','GLASS','','',1.00,0.00,46,5,'📱','Pcs',0.00,0.00,0.00,'Socdaal mobile accessories','Ridwaan','2026-11-22','',NULL),
 (28,'CABLEC-723','CABLE-C','CABLE','Type-C to Type-C 100W Cable','Type-C to Type-C 100W Cable','','',1.00,0.00,19,5,'📱','Pcs',0.00,0.00,0.00,'Socdaal mobile accessories','Ridwaan','2026-11-22','',NULL),
-(29,'TECNOMO-188','TECNO MOBILE','PHONE','PHONE','PHONE','','',8.00,0.00,3,5,'📱','Pcs',7.00,0.00,0.00,'DUBIA','Admin','2026-11-22','2000020448205',''),
+(29,'TECNOMO-188','TECNO MOBILE','PHONE','PHONE','PHONE','','',8.00,0.00,2,5,'📱','Pcs',7.00,0.00,0.00,'DUBIA','Admin','2026-11-22','2000020448205',''),
 (30,'AIRPODS-337','AIRPODS MAX','EARPHONE','Airpods Pro / Max','Airpods Pro / Max','','',10.00,0.00,1,5,'📱','Pcs',9.00,0.00,0.00,'Socdaal mobile accessories','Admin','2026-11-23','2000057009868',''),
 (31,'LCDOPPO-319','LCD OPPO A77S BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',10.00,0.00,0,5,'📱','Pcs',7.00,0.00,0.00,'DUBIA','Admin','2026-11-23','2000018694613',''),
 (32,'SAMSUNG-366','Samsung Cover','PHONE COVER','Clear MagSafe Case','Clear MagSafe Case','','',2.00,0.00,29,5,'📱','Pcs',1.50,0.00,0.00,'Socdaal mobile accessories','Admin','2026-11-23','2000028284892',''),
 (33,'LCDIPH-237','LCD IPH 16 PRO MAX GX BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',50.00,0.00,0,5,'📱','Pcs',42.00,0.00,0.00,'DUBIA','Admin','2026-11-24','2000054085063',''),
 (34,'LCDIPH-148','LCD IPH 14 PRO MAX INC BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',30.00,0.00,0,5,'📱','Pcs',15.00,0.00,0.00,'DUBIA','Admin','2026-11-24','2000033037417',''),
 (35,'IPH14P-107','IPH 14 PRO MAX BACK COVER','PHONE PARTS','BACK GLASS','BACK GLASS','','',6.00,0.00,2,5,'📱','Pcs',2.50,0.00,0.00,'DUBIA','Admin','2026-11-24','2000080478823',''),
-(36,'LCDIPH-267','LCD IPH 13 PRO MAX INC BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',30.00,0.00,1,5,'📱','Pcs',13.00,0.00,0.00,'DUBIA','Admin','2026-11-24','2000084247688',''),
+(36,'LCDIPH-267','LCD IPH 13 PRO MAX INC BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',30.00,0.00,0,5,'📱','Pcs',13.00,0.00,0.00,'DUBIA','Admin','2026-11-24','2000084247688',''),
 (37,'LCDA17-810','LCD A17 INCELL FRAME','PHONE PARTS','LCD Screens','LCD Screens','','',10.00,0.00,1,5,'📱','Pcs',7.50,0.00,0.00,'CAALAMI ELETRONIC','Admin','2026-11-24','2000074009639',''),
 (38,'FLEXCAB-302','flex cable I.PH 13 pro max','PHONE PARTS','Charging Flex Cable','Charging Flex Cable','','',7.00,0.00,0,5,'📱','Pcs',4.50,0.00,0.00,'','Admin','2026-11-25','2000086751675',''),
 (39,'LCDA042-523','LCD A042 (A04E)SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,2,5,'📱','Pcs',7.50,0.00,0.00,'DUBIA','Admin','2026-11-26','2000060456891',''),
 (40,'LCDA11-188','LCD A11 SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,2,5,'📱','Pcs',7.50,0.00,0.00,'DUBIA','Admin','2026-11-26','2000067725785',''),
 (41,'LCDA02S-427','LCD A02S SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,1,5,'📱','Pcs',7.50,0.00,0.00,'DUBIA','Admin','2026-11-26','2000024917392',''),
-(42,'LCDINFI-591','LCD INFINIX HOT 50 / X670/ SMART 9 BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,1,5,'📱','Pcs',6.00,0.00,0.00,'DUBIA','Admin','2026-11-26','2000058409354',''),
-(43,'LCDA047-616','LCD A047/A136 SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,7.50,1,5,'📱','Pcs',7.50,0.00,0.00,'DUBIA','Admin','2026-11-26','2000047010427',''),
+(42,'LCDINFI-591','LCD INFINIX HOT 50 / X670/ SMART 9 BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,0,5,'📱','Pcs',6.00,0.00,0.00,'DUBIA','Admin','2026-11-26','2000058409354',''),
+(43,'LCDA047-616','LCD A047/A136 SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,7.50,3,5,'📱','Pcs',7.50,0.00,0.00,'DUBIA','Admin','2026-11-26','2000047010427',''),
 (44,'LCDIPH-785','LCD IPH XSMAX GX ORG','PHONE PARTS','LCD Screens','LCD Screens','','',23.00,0.00,0,5,'📱','Pcs',21.50,0.00,0.00,'DUBIA','Admin','2026-11-26','2000020351970',''),
 (45,'A13ONO-627','A13 ON/OFF SAM ORG','PHONE PARTS','POWER','POWER','','',2.00,0.00,1,5,'📱','Pcs',1.00,0.00,0.00,'DUBIA','Admin','2026-11-26','2000030718610',''),
 (46,'LCDA16-121','LCD A16 INCELL SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',9.00,0.00,1,5,'📱','Pcs',7.00,0.00,0.00,'DUBIA','Admin','2026-11-26','2000081190773',''),
 (47,'SAMSUNG-372','Samsung Charger 25w','CHARGER','20W PD Fast Charger','20W PD Fast Charger','','',3.00,0.00,5,5,'📱','Pcs',1.80,0.00,0.00,'DUBIA','Admin','2026-11-27','2000063333060',''),
 (48,'MICROCH-107','micro charger','CHARGER','20W PD Fast Charger','20W PD Fast Charger','','',2.00,0.00,1,5,'📱','Pcs',1.50,0.00,0.00,'Socdaal mobile accessories','Admin','2026-11-27','2000099996714',''),
-(49,'LCDA055-108','LCD A055 SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,1,5,'📱','Pcs',7.00,0.00,0.00,'DUBIA','Admin','2026-11-27','2000041592838','');
+(49,'LCDA055-108','LCD A055 SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,0,5,'📱','Pcs',7.00,0.00,0.00,'DUBIA','Admin','2026-11-27','2000041592838',''),
+(50,'LCDA032-100','LCD A032 SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',6.50,0.00,0,5,'📱','Pcs',8.00,0.00,0.00,'DUBIA','Admin','2026-11-27','2000033244346',''),
+(51,'LCDA146-648','LCD A146B SAM BLK ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',8.00,0.00,0,5,'📱','Pcs',7.00,0.00,0.00,'DUBIA','Admin','2026-11-28','2000061662455',''),
+(52,'LEDBB4-858','LED BB-4509 TOUCH','LIGHT','TOUCH HAND','TOUCH HAND','','',2.00,0.00,3,5,'📱','Pcs',1.20,0.00,0.00,'DUBIA','Admin','2026-11-28','2000065203232',''),
+(53,'LCDIPH-642','LCD IPH XR GX BLK ORG','PHONE PARTS','LCD Screens','LCD Screens','','',18.00,0.00,0,5,'📱','Pcs',12.00,0.00,0.00,'DUBIA','Admin','2026-11-28','2000080367631',''),
+(54,'IPHXBA-718','IPH X BACK COVER','PHONE PARTS','Back glass','Back glass','','',6.00,0.00,0,5,'📱','Pcs',1.20,0.00,0.00,'DUBIA','Admin','2026-11-29','2000066980494',''),
+(55,'LCDIPH-758','LCD IPH X GX ORG','PHONE PARTS','LCD Screens','LCD Screens','','',13.00,0.00,0,5,'📱','Pcs',9.00,0.00,0.00,'','Admin','2026-11-29','2000089698868',''),
+(56,'RGBLED-226','RGB LED U160 PRO','LIGHT','RGB Desk Atmosphere Light','RGB Desk Atmosphere Light','','',7.00,0.00,19,5,'📱','Pcs',5.00,0.00,0.00,'DUBIA','Admin','2026-11-29','2000033806802',''),
+(57,'LCDA23-397','LCD A23 BLK SAM ORG 100%','PHONE PARTS','LCD Screens','LCD Screens','','',9.00,9.00,1,5,'📱','Pcs',9.00,0.00,0.00,'STAR ELECRONIC','Ridwaan','2026-11-29','',NULL);
 /*!40000 ALTER TABLE `products` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -417,7 +460,7 @@ CREATE TABLE `purchase_items` (
   `created_user` varchar(100) DEFAULT 'Ridwaan',
   `purchased_date` datetime DEFAULT current_timestamp(),
   PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=1183 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=1185 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -431,7 +474,9 @@ INSERT INTO `purchase_items` VALUES
 (1179,6,'Samsung Galaxy A30 4G','Accessories',2,'Pcs',300.00,0.00,300.00,0.00,600.00,2,'RIDWAAN HUSSEIN','Ridwaan','2026-11-20 23:28:50'),
 (1180,7,'SUPER X GLASS','GLASS',60,'Pcs',0.28,0.00,0.28,0.00,16.80,60,'Socdaal mobile accessories','Ridwaan','2026-11-22 17:24:49'),
 (1181,8,'CABLE-C','Accessories',20,'Pcs',0.70,0.00,0.70,0.00,14.00,20,'Socdaal mobile accessories','Ridwaan','2026-11-22 17:26:35'),
-(1182,9,'LCD A047/A136 SAM BLK ORG 100%','PHONE PARTS',1,'Pcs',7.50,0.00,7.50,8.00,7.50,1,'CAALAMI ELETRONIC','Ridwaan','2026-11-27 21:12:53');
+(1182,9,'LCD A047/A136 SAM BLK ORG 100%','PHONE PARTS',1,'Pcs',7.50,0.00,7.50,8.00,7.50,1,'CAALAMI ELETRONIC','Ridwaan','2026-11-27 21:12:53'),
+(1183,10,'LCD A047/A136 SAM BLK ORG 100%','PHONE PARTS',3,'Pcs',7.50,0.00,7.50,8.00,22.50,3,'CAALAMI ELETRONIC','Ridwaan','2026-11-29 12:28:27'),
+(1184,11,'LCD A23 BLK SAM ORG 100%','PHONE PARTS',1,'Pcs',9.00,0.00,9.00,0.00,9.00,1,'STAR ELECRONIC','Ridwaan','2026-11-29 12:32:53');
 /*!40000 ALTER TABLE `purchase_items` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -500,7 +545,7 @@ CREATE TABLE `purchases` (
   `notes` text DEFAULT NULL,
   `created_at` timestamp NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=12 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -514,7 +559,9 @@ INSERT INTO `purchases` VALUES
 (6,'#4291','RIDWAAN HUSSEIN','634578264','Boorama Branch','2026-11-20','2026-11-20','Credit',600.00,0.00,600.00,0.00,0.00,600.00,'ZAAD','Ridwaan',NULL,'2026-11-20 20:28:50'),
 (7,'#2665','Socdaal mobile accessories','634706094','Boorama Branch','2026-11-22','2026-11-22','Credit',16.80,0.00,16.80,0.00,0.00,16.80,'ZAAD','Ridwaan',NULL,'2026-11-22 14:24:49'),
 (8,'#4677','Socdaal mobile accessories','634706094','Boorama Branch','2026-11-22','2026-11-22','Credit',14.00,0.00,14.00,0.00,0.00,14.00,'ZAAD','Ridwaan',NULL,'2026-11-22 14:26:35'),
-(9,'#8883','CAALAMI ELETRONIC','633404186','Boorama Branch','2026-11-27','2026-11-27','Credit',7.50,0.00,7.50,0.00,0.00,7.50,'ZAAD','Ridwaan',NULL,'2026-11-27 18:12:53');
+(9,'#8883','CAALAMI ELETRONIC','633404186','Boorama Branch','2026-11-27','2026-11-27','Credit',7.50,0.00,7.50,0.00,0.00,7.50,'ZAAD','Ridwaan',NULL,'2026-11-27 18:12:53'),
+(10,'#7993','CAALAMI ELETRONIC','633404186','Boorama Branch','2026-11-29','2026-11-29','Credit',22.50,0.00,22.50,0.00,0.00,22.50,'ZAAD','Ridwaan',NULL,'2026-11-29 09:28:27'),
+(11,'#7526','STAR ELECRONIC','636763195','Boorama Branch','2026-11-29','2026-11-29','Credit',9.00,0.00,9.00,0.00,0.00,9.00,'ZAAD','Ridwaan',NULL,'2026-11-29 09:32:53');
 /*!40000 ALTER TABLE `purchases` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -569,7 +616,7 @@ CREATE TABLE `repair_job_parts` (
   `price` decimal(10,2) DEFAULT 0.00,
   `total` decimal(10,2) DEFAULT 0.00,
   PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=18 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=34 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -591,7 +638,23 @@ INSERT INTO `repair_job_parts` VALUES
 (14,8,27,'SUPER X GLASS',1,1.00,1.00),
 (15,9,44,'LCD IPH XSMAX GX ORG',1,23.00,23.00),
 (16,10,43,'LCD A047/A136 SAM BLK ORG 100%',1,8.00,8.00),
-(17,10,27,'SUPER X GLASS',1,1.00,1.00);
+(17,10,27,'SUPER X GLASS',1,1.00,1.00),
+(18,11,50,'LCD A032 SAM BLK ORG 100%',1,7.00,7.00),
+(19,11,27,'SUPER X GLASS',1,1.00,1.00),
+(20,12,49,'LCD A055 SAM BLK ORG 100%',1,7.00,7.00),
+(21,12,27,'SUPER X GLASS',1,1.00,1.00),
+(22,13,43,'LCD A047/A136 SAM BLK ORG 100%',1,8.00,8.00),
+(23,13,27,'SUPER X GLASS',1,1.00,1.00),
+(24,14,51,'LCD A146B SAM BLK ORG 100%',1,8.00,8.00),
+(25,14,27,'SUPER X GLASS',1,1.00,1.00),
+(26,15,42,'LCD INFINIX HOT 50 / X670/ SMART 9 BLK ORG',1,8.00,8.00),
+(27,15,27,'SUPER X GLASS',1,1.00,1.00),
+(28,16,36,'LCD IPH 13 PRO MAX INC BLK ORG',1,30.00,30.00),
+(29,16,27,'SUPER X GLASS',1,1.00,1.00),
+(30,17,53,'LCD IPH XR GX BLK ORG',1,10.00,10.00),
+(31,18,54,'IPH X BACK COVER',1,6.00,6.00),
+(32,18,55,'LCD IPH X GX ORG',1,9.00,9.00),
+(33,18,27,'SUPER X GLASS',1,1.00,1.00);
 /*!40000 ALTER TABLE `repair_job_parts` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -633,7 +696,7 @@ CREATE TABLE `repair_jobs` (
   `created_at` timestamp NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   UNIQUE KEY `job_number` (`job_number`)
-) ENGINE=InnoDB AUTO_INCREMENT=11 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=19 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -649,7 +712,15 @@ INSERT INTO `repair_jobs` VALUES
 (7,'REP-20261126-6059',22,'raadiya','0634458536','A13','','','','display laga badalaayay','',2,'Abdirahman Daud',2.00,NULL,'screening',2.00,10.00,0.00,12.00,0.00,'Delivered','Cash','2026-11-26','2026-11-27','Boorama Branch','Ridwaan Admin','2026-11-26 19:01:28'),
 (8,'REP-20261126-9003',23,'Hayaat Mohamed Cawaale','634555252','A13','','','','display change','',2,'Abdirahman Daud',2.00,NULL,'screening',4.00,9.00,0.00,13.00,0.00,'Delivered','Cash','2026-11-26','2026-11-27','Boorama Branch','Ridwaan Admin','2026-11-26 19:56:39'),
 (9,'REP-20261126-9844',24,'khayre muuse','0637108616','xs max','','','','display change','',2,'Abdirahman Daud',2.00,NULL,'screening',5.00,23.00,0.00,28.00,28.00,'Delivered','Cash','2026-11-26','2026-11-27','Boorama Branch','Ridwaan Admin','2026-11-26 20:03:30'),
-(10,'REP-20261127-4862',1,'Walk-In Customer','','A13','','','','display change','',2,'Abdirahman Daud',2.00,NULL,'screening',4.00,9.00,0.00,13.00,13.00,'Delivered','Cash','2026-11-27','2026-11-28','Boorama Branch','Ridwaan Admin','2026-11-27 18:38:18');
+(10,'REP-20261127-4862',1,'Walk-In Customer','','A13','','','','display change','',2,'Abdirahman Daud',2.00,NULL,'screening',4.00,9.00,0.00,13.00,13.00,'Delivered','Cash','2026-11-27','2026-11-28','Boorama Branch','Ridwaan Admin','2026-11-27 18:38:18'),
+(11,'REP-20261127-2350',25,'haruun camir geedan','634459065','a032 core','','','','display change','',2,'Abdirahman Daud',0.00,NULL,'screening',3.00,8.00,0.00,11.00,0.00,'Delivered','Cash','2026-11-27','2026-11-28','Boorama Branch','Ridwaan Admin','2026-11-27 19:35:45'),
+(12,'REP-20261128-2632',1,'Walk-In Customer','','a055','','','','display change','',2,'Abdirahman Daud',1.00,NULL,'screening',3.00,8.00,0.00,11.00,11.00,'Delivered','Cash','2026-11-28','2026-11-29','Boorama Branch','Ridwaan Admin','2026-11-28 14:16:38'),
+(13,'REP-20261128-2826',1,'Walk-In Customer','','A13','','','','changed display','',2,'Abdirahman Daud',3.00,NULL,'screening',4.00,9.00,0.00,13.00,13.00,'Delivered','Cash','2026-11-28','2026-11-29','Boorama Branch','Ridwaan Admin','2026-11-28 14:22:35'),
+(14,'REP-20261128-9669',1,'Walk-In Customer','','A146B','','','','DISPLAY CHANGE','',2,'Abdirahman Daud',3.00,NULL,'screening',4.00,9.00,0.00,13.00,13.00,'Delivered','Cash','2026-11-28','2026-11-29','Boorama Branch','Ridwaan Admin','2026-11-28 14:40:49'),
+(15,'REP-20261128-4536',1,'Walk-In Customer','','SMART 9','','','','CHANGE DISPLAY','',NULL,'Unassigned',0.00,NULL,'screening',1.00,9.00,0.00,10.00,10.00,'Delivered','Cash','2026-11-28','2026-11-29','Boorama Branch','Ridwaan Admin','2026-11-28 14:42:16'),
+(16,'REP-20261128-9418',1,'Walk-In Customer','','IPHONE 13 PRO MAX','','','','DISPLAY CHANGE','',2,'Abdirahman Daud',0.00,NULL,'screening',1.00,31.00,0.00,32.00,32.00,'Received','Cash','2026-11-28','2026-11-29','Boorama Branch','Ridwaan Admin','2026-11-28 15:22:44'),
+(17,'REP-20261128-5672',26,'MAXAMED JAAMAC','0634042338','XR','','','','DISPLAY CHANGE','',2,'Abdirahman Daud',2.00,NULL,'screening',10.00,10.00,0.00,20.00,0.00,'Received','Cash','2026-11-28','2026-11-29','Boorama Branch','Ridwaan Admin','2026-11-28 19:35:55'),
+(18,'REP-20261129-2552',27,'walking customer','632000000','X','','','','CHANGE DISPLAY AND BACK GLASS CHANGE','',2,'Abdirahman Daud',3.00,NULL,'back glass replacement + screening',12.00,16.00,0.00,28.00,28.00,'Received','Cash','2026-11-29','2026-11-30','Boorama Branch','Ridwaan Admin','2026-11-29 09:16:27');
 /*!40000 ALTER TABLE `repair_jobs` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -712,7 +783,7 @@ CREATE TABLE `sale_items` (
   PRIMARY KEY (`id`),
   KEY `sale_id` (`sale_id`),
   CONSTRAINT `sale_items_ibfk_1` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB AUTO_INCREMENT=15 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=19 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -733,7 +804,11 @@ INSERT INTO `sale_items` VALUES
 (11,9,37,'LCD A17 INCELL FRAME',1,10.00,10.00,'Pcs',10.00,0.00,0.00,0.00,10.00,'Returned','Boorama Branch','#9','Ridwaan Admin','2026-11-26'),
 (12,10,37,'LCD A17 INCELL FRAME',1,10.00,10.00,'Pcs',10.00,0.00,0.00,0.00,10.00,'Returned','Boorama Branch','#10','Ridwaan Admin','2026-11-27'),
 (13,11,47,'Samsung Charger 25w',1,3.00,3.00,'Pcs',3.00,0.00,0.00,0.00,3.00,'Retail','Boorama Branch','#11','Ridwaan Admin','2026-11-27'),
-(14,12,29,'TECNO MOBILE',1,8.00,8.00,'Pcs',8.00,0.00,0.00,0.00,8.00,'Retail','Boorama Branch','#12','Ridwaan Admin','2026-11-27');
+(14,12,29,'TECNO MOBILE',1,8.00,8.00,'Pcs',8.00,0.00,0.00,0.00,8.00,'Retail','Boorama Branch','#12','Ridwaan Admin','2026-11-27'),
+(15,13,52,'LED BB-4509 TOUCH',1,2.50,2.50,'Pcs',2.50,0.00,0.00,0.00,2.00,'Retail','Boorama Branch','#13','Ridwaan Admin','2026-11-28'),
+(16,14,27,'SUPER X GLASS',1,1.00,1.00,'Pcs',1.00,0.00,0.00,0.00,1.00,'Retail','Boorama Branch','#14','Ridwaan Admin','2026-11-28'),
+(17,15,56,'RGB LED U160 PRO',1,9.00,9.00,'Pcs',9.00,0.00,0.00,0.00,7.00,'Retail','Boorama Branch','#15','Ridwaan Admin','2026-11-29'),
+(18,16,29,'TECNO MOBILE',1,8.50,8.50,'Pcs',8.50,0.00,0.00,0.00,8.00,'Retail','Boorama Branch','#16','Ridwaan Admin','2026-11-29');
 /*!40000 ALTER TABLE `sale_items` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -765,7 +840,7 @@ CREATE TABLE `sales` (
   `created_at` timestamp NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   UNIQUE KEY `invoice_number` (`invoice_number`)
-) ENGINE=InnoDB AUTO_INCREMENT=13 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=17 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -784,7 +859,11 @@ INSERT INTO `sales` VALUES
 (9,'#9','Walk-In Customer','+252 63 4001923','Boorama Branch','2026-11-26','2026-11-29','2026','November',10.00,0.00,0.00,0.00,'Cash On Hand','','1x LCD A17 INCELL FRAME','Due','2026-11-26 19:14:29'),
 (10,'#10','Walk-In Customer','+252 63 4001923','Boorama Branch','2026-11-27','2026-12-04','2026','November',10.00,0.00,0.00,0.00,'Cash On Hand','','1x LCD A17 INCELL FRAME','Due','2026-11-27 16:30:04'),
 (11,'#11','Walk-In Customer','+252 63 4001923','Boorama Branch','2026-11-27','2026-12-04','2026','November',3.00,0.00,3.00,3.00,'Cash On Hand','','1x Samsung Charger 25w','Paid','2026-11-27 18:06:25'),
-(12,'#12','Walk-In Customer','+252 63 4001923','Boorama Branch','2026-11-27','2026-12-04','2026','November',8.00,0.00,8.00,8.00,'Cash On Hand','','1x TECNO MOBILE','Paid','2026-11-27 18:06:40');
+(12,'#12','Walk-In Customer','+252 63 4001923','Boorama Branch','2026-11-27','2026-12-04','2026','November',8.00,0.00,8.00,8.00,'Cash On Hand','','1x TECNO MOBILE','Paid','2026-11-27 18:06:40'),
+(13,'#13','Walk-In Customer','+252 63 4001923','Boorama Branch','2026-11-28','2026-12-05','2026','November',2.50,0.00,2.50,2.50,'Cash On Hand','','1x LED BB-4509 TOUCH','Paid','2026-11-28 14:46:14'),
+(14,'#14','Walk-In Customer','+252 63 4001923','Boorama Branch','2026-11-28','2026-12-05','2026','November',1.00,0.00,1.00,1.00,'Cash On Hand','','1x SUPER X GLASS','Paid','2026-11-28 15:23:01'),
+(15,'#15','SAMATAR ELECTRONICS','+252 63 4771234','Boorama Branch','2026-11-29','2026-12-06','2026','November',9.00,0.00,9.00,9.00,'Cash On Hand','','1x RGB LED U160 PRO','Paid','2026-11-29 09:26:00'),
+(16,'#16','SAMATAR ELECTRONICS','+252 63 4771234','Boorama Branch','2026-11-29','2026-12-06','2026','November',8.50,0.00,8.50,8.50,'Cash On Hand','','1x TECNO MOBILE','Paid','2026-11-29 09:26:18');
 /*!40000 ALTER TABLE `sales` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -881,7 +960,7 @@ CREATE TABLE `suppliers` (
   `joined_at` date DEFAULT curdate(),
   `notes` text DEFAULT NULL,
   PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=16 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=17 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -893,7 +972,8 @@ LOCK TABLES `suppliers` WRITE;
 INSERT INTO `suppliers` VALUES
 (13,'Socdaal mobile accessories','634706094','borama',30.80,'Admin','2026-11-22',NULL),
 (14,'DUBIA','0634000000','BOORAMA',0.00,'Admin','2026-11-22',NULL),
-(15,'CAALAMI ELETRONIC','633404186','BORAMA',7.50,'Admin','2026-11-24',NULL);
+(15,'CAALAMI ELETRONIC','633404186','BORAMA',30.00,'Admin','2026-11-24',NULL),
+(16,'STAR ELECRONIC','636763195','BORAMA',9.00,'Admin','2026-11-29',NULL);
 /*!40000 ALTER TABLE `suppliers` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -924,7 +1004,7 @@ LOCK TABLES `technicians` WRITE;
 /*!40000 ALTER TABLE `technicians` DISABLE KEYS */;
 INSERT INTO `technicians` VALUES
 (1,'Ahmed Nur Farah','064434','Mobile & Laptop Repair',6.00,'Active','2026-11-24 16:49:45'),
-(2,'Abdirahman Daud','634547497','General Technician',19.00,'Active','2026-11-25 08:45:34');
+(2,'Abdirahman Daud','634547497','General Technician',31.00,'Active','2026-11-25 08:45:34');
 /*!40000 ALTER TABLE `technicians` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -974,4 +1054,4 @@ UNLOCK TABLES;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-11-27 22:18:50
+-- Dump completed on 2026-11-29 12:47:43

@@ -365,13 +365,30 @@ $isSalesTransOpen = in_array($currentPage, ['create_sales.php', 'sales_items.php
             <i data-lucide="chevron-right" class="w-3.5 h-3.5 text-slate-500 group-hover:text-slate-300"></i>
         </a>
 
-        <a href="invoices.php?branch=<?= urlencode($currentBranch) ?>&status=Due" class="flex items-center justify-between px-3 py-2 rounded-xl transition-all group text-slate-300 hover:text-white hover:bg-white/5 font-medium">
-            <span class="flex items-center gap-3">
-                <i data-lucide="scale" class="w-4 h-4 text-slate-400 group-hover:text-white"></i>
-                <span>Liability</span>
-            </span>
-            <i data-lucide="chevron-right" class="w-3.5 h-3.5 text-slate-500 group-hover:text-slate-300"></i>
-        </a>
+        <!-- Liability Dropdown Parent -->
+        <?php
+        $isLiabilityOpen = in_array($currentPage, ['liabilities.php', 'add_liability.php']);
+        ?>
+        <div class="space-y-1">
+            <button type="button" onclick="toggleLiabilityMenu(event)" class="w-full flex items-center justify-between px-3 py-2 rounded-xl transition-all group cursor-pointer <?= $isLiabilityOpen ? 'bg-red-600 text-white font-bold shadow-md shadow-red-900/40' : 'text-slate-300 hover:text-white hover:bg-white/5 font-medium' ?>">
+                <span class="flex items-center gap-3">
+                    <i data-lucide="scale" class="w-4 h-4 <?= $isLiabilityOpen ? 'text-white' : 'text-slate-400 group-hover:text-white' ?>"></i>
+                    <span>Liability</span>
+                </span>
+                <i data-lucide="chevron-down" id="liability-chevron" class="w-3.5 h-3.5 <?= $isLiabilityOpen ? 'text-white' : 'text-slate-500 group-hover:text-slate-300 -rotate-90' ?> transition-transform duration-200"></i>
+            </button>
+
+            <div id="sub-liabilities" class="<?= $isLiabilityOpen ? '' : 'hidden' ?> bg-[#0c0304]/90 rounded-2xl p-2 space-y-1 mt-1 border border-white/5">
+                <a href="liabilities.php?branch=<?= urlencode($currentBranch) ?>" class="flex items-center gap-3 px-3 py-2 rounded-xl text-xs transition-all <?= $currentPage === 'liabilities.php' ? 'bg-red-600 text-white font-bold' : 'text-slate-300 hover:text-white hover:bg-white/5 font-medium' ?>">
+                    <span class="w-2.5 h-2.5 rounded-full border border-slate-400 shrink-0 inline-block <?= $currentPage === 'liabilities.php' ? 'border-white bg-white' : '' ?>"></span>
+                    <span>Liability List</span>
+                </a>
+                <a href="add_liability.php?branch=<?= urlencode($currentBranch) ?>" class="flex items-center gap-3 px-3 py-2 rounded-xl text-xs transition-all <?= $currentPage === 'add_liability.php' ? 'bg-red-600 text-white font-bold' : 'text-slate-300 hover:text-white hover:bg-white/5 font-medium' ?>">
+                    <span class="w-2.5 h-2.5 rounded-full border border-slate-400 shrink-0 inline-block <?= $currentPage === 'add_liability.php' ? 'border-white bg-white' : '' ?>"></span>
+                    <span>Add Liability</span>
+                </a>
+            </div>
+        </div>
 
         <a href="sales_items.php?branch=<?= urlencode($currentBranch) ?>" class="flex items-center justify-between px-3 py-2 rounded-xl transition-all group text-slate-300 hover:text-white hover:bg-white/5 font-medium">
             <span class="flex items-center gap-3">
@@ -392,7 +409,7 @@ $isSalesTransOpen = in_array($currentPage, ['create_sales.php', 'sales_items.php
             ['label' => 'Repair Report', 'href' => 'repair_report.php?branch=' . urlencode($currentBranch), 'page' => 'repair_report.php'],
             ['label' => 'Technician Costs Report', 'href' => 'technicians.php?report=costs&branch=' . urlencode($currentBranch), 'page' => ''],
             ['label' => 'Expense Reports', 'href' => '#expense-reports', 'page' => ''],
-            ['label' => 'Liability Reports', 'href' => '#liability-reports', 'page' => ''],
+            ['label' => 'Liability Reports', 'href' => 'liabilities.php?branch=' . urlencode($currentBranch), 'page' => 'liabilities.php'],
             ['label' => 'Customer Balance Reports', 'href' => '#customer-balance-reports', 'page' => ''],
             ['label' => 'Customer History Report', 'href' => '#customer-history-report', 'page' => ''],
             ['label' => 'Payment Report', 'href' => '#payment-report', 'page' => ''],
@@ -540,6 +557,18 @@ function togglePaymentMenu(e) {
     if (e) e.preventDefault();
     const menu = document.getElementById('sub-payments');
     const chevron = document.getElementById('payment-chevron');
+    if (menu) {
+        menu.classList.toggle('hidden');
+    }
+    if (chevron) {
+        chevron.classList.toggle('-rotate-90');
+    }
+}
+
+function toggleLiabilityMenu(e) {
+    if (e) e.preventDefault();
+    const menu = document.getElementById('sub-liabilities');
+    const chevron = document.getElementById('liability-chevron');
     if (menu) {
         menu.classList.toggle('hidden');
     }
