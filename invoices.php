@@ -623,128 +623,125 @@ foreach ($items as $it) {
 
 
 <!-- ═══════════════════════════════════════════════════════════════════════════
-     PRINTABLE INVOICE TEMPLATE (Exact match to Screenshot 1)
+     PRINTABLE INVOICE TEMPLATE (Exact match to design image)
      ═══════════════════════════════════════════════════════════════════════════ -->
 <div id="invoice-print-container" class="hidden">
-    <div id="invoice-sheet" class="p-8 max-w-2xl mx-auto bg-white text-slate-900 font-sans space-y-6">
-        <!-- Header -->
-        <div class="flex items-start justify-between">
-            <div class="flex items-start gap-3">
-                <img src="assets/images/amaani-logo.jpg" alt="Amaani Electronics" class="h-12 w-auto object-contain">
+    <div id="invoice-sheet" style="padding:32px; max-width:680px; margin:0 auto; background:#fff; font-family:'Segoe UI',Arial,sans-serif; color:#1e293b;">
+
+        <!-- ── HEADER ── -->
+        <div style="display:flex; align-items:flex-start; justify-content:space-between; margin-bottom:12px;">
+            <!-- Left: Logo + Company -->
+            <div style="display:flex; align-items:flex-start; gap:12px;">
+                <img src="assets/images/amaani-logo.jpg" alt="Logo" style="height:52px; width:auto; object-fit:contain;">
                 <div>
-                    <h1 class="text-base font-black text-[#c00000] uppercase tracking-wide">AMAANI ELECTRONICS</h1>
-                    <p class="text-xs text-slate-600 font-medium">Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</p>
-                    <p class="text-[11px] text-slate-400">Sisibta, Borama, Somaliland</p>
-                    <p class="text-[11px] text-slate-400">Tel: 634547497</p>
+                    <div style="font-size:17px; font-weight:900; color:#c00000; letter-spacing:1px; text-transform:uppercase; line-height:1.2;">CAALAMI ELECTRONICS</div>
+                    <div style="font-size:11px; color:#475569; font-weight:500; margin-top:2px;">Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</div>
+                    <div style="font-size:10px; color:#64748b; margin-top:1px;">Sisibta, Borama, Somaliland</div>
+                    <div style="font-size:10px; color:#64748b; margin-top:1px;">Tel: 634547497</div>
                 </div>
             </div>
-
-            <div class="text-right">
-                <h2 class="text-2xl font-black text-[#c00000] tracking-widest uppercase">INVOICE</h2>
-                <div class="text-xs text-slate-600 space-y-0.5 mt-1 font-medium">
-                    <div><span class="font-bold">Invoice #:</span> <span id="print-inv-num">1</span></div>
-                    <div><span class="font-bold">Date:</span> <span id="print-inv-date">10/10/2026</span></div>
-                    <div><span class="font-bold">Payment:</span> <span id="print-inv-method">Cash</span></div>
+            <!-- Right: INVOICE title + details -->
+            <div style="text-align:right;">
+                <div style="font-size:26px; font-weight:900; color:#c00000; letter-spacing:3px; text-transform:uppercase; line-height:1;">INVOICE</div>
+                <div style="font-size:11px; color:#475569; margin-top:6px; line-height:1.7;">
+                    <div><span style="font-weight:700;">Invoice #:</span> <span id="print-inv-num">1</span></div>
+                    <div><span style="font-weight:700;">Date:</span> <span id="print-inv-date">10/10/2026</span></div>
+                    <div><span style="font-weight:700;">Payment:</span> <span id="print-inv-method">Cash</span></div>
                 </div>
             </div>
         </div>
 
-        <!-- Red Horizontal Divider -->
-        <div class="h-0.5 bg-[#c00000] w-full"></div>
+        <!-- Red Divider -->
+        <div style="height:2px; background:#c00000; width:100%; margin-bottom:14px;"></div>
 
-        <!-- Invoice To & Cashier / Staff Box -->
-        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex items-start justify-between text-xs">
+        <!-- ── INVOICE TO / CASHIER BOX ── -->
+        <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px 16px; display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:16px;">
             <div>
-                <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">INVOICE TO:</span>
-                <span id="print-inv-customer" class="font-black text-slate-900 text-sm uppercase block mt-0.5">DAAHIR CADUUR</span>
+                <div style="font-size:9px; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:1px; margin-bottom:3px;">INVOICE TO:</div>
+                <div id="print-inv-customer" style="font-size:15px; font-weight:900; color:#0f172a; text-transform:uppercase; letter-spacing:0.5px;">DAAHIR CADUUR</div>
             </div>
-            <div class="text-right">
-                <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">CASHIER / STAFF:</span>
-                <span id="print-inv-cashier" class="font-black text-slate-900 text-xs block mt-0.5">A/rahman Ismail Ali</span>
-                <span id="print-inv-branch" class="text-slate-500 text-[11px] block mt-0.5">Boorama Branch</span>
+            <div style="text-align:right;">
+                <div style="font-size:9px; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:1px; margin-bottom:3px;">CASHIER / STAFF:</div>
+                <div id="print-inv-cashier" style="font-size:12px; font-weight:900; color:#0f172a;">A/rahman Ismail Ali</div>
+                <div id="print-inv-branch" style="font-size:11px; color:#64748b; margin-top:1px;">Boorama Branch</div>
             </div>
         </div>
 
-        <!-- Table -->
-        <table class="w-full text-left text-xs">
-            <thead class="bg-[#c00000] text-white uppercase font-black text-[10px]">
-                <tr>
-                    <th class="py-2 px-3 w-10 text-center">#</th>
-                    <th class="py-2 px-4">ITEM DESCRIPTION</th>
-                    <th class="py-2 px-3 text-center">QTY</th>
-                    <th class="py-2 px-4 text-right">PRICE</th>
-                    <th class="py-2 px-4 text-right">TOTAL</th>
+        <!-- ── ITEMS TABLE ── -->
+        <table style="width:100%; border-collapse:collapse; font-size:12px; margin-bottom:16px;">
+            <thead>
+                <tr style="background:#c00000; color:#fff;">
+                    <th style="padding:8px 10px; text-align:center; font-weight:800; font-size:10px; text-transform:uppercase; width:36px;">#</th>
+                    <th style="padding:8px 10px; text-align:left; font-weight:800; font-size:10px; text-transform:uppercase;">ITEM DESCRIPTION</th>
+                    <th style="padding:8px 10px; text-align:center; font-weight:800; font-size:10px; text-transform:uppercase; width:70px;">QTY</th>
+                    <th style="padding:8px 10px; text-align:right; font-weight:800; font-size:10px; text-transform:uppercase; width:80px;">PRICE</th>
+                    <th style="padding:8px 10px; text-align:right; font-weight:800; font-size:10px; text-transform:uppercase; width:80px;">TOTAL</th>
                 </tr>
             </thead>
-            <tbody id="print-inv-items-body" class="divide-y divide-slate-100 font-medium">
+            <tbody id="print-inv-items-body" style="border-bottom:1px solid #e2e8f0;">
                 <!-- Injected via JS -->
             </tbody>
         </table>
 
-        <!-- Totals & Stamp -->
-        <div class="flex items-start justify-between pt-2">
+        <!-- ── STAMP + TOTALS ROW ── -->
+        <div style="display:flex; align-items:flex-start; justify-content:space-between; margin-bottom:28px;">
+            <!-- Left: Stamp + Note -->
             <div>
-                <!-- Stamp -->
-                <div id="print-stamp-box">
-                    <div class="inline-flex items-center gap-1.5 border-2 border-dashed border-emerald-500 text-emerald-600 bg-emerald-50/50 rounded-xl px-4 py-2 font-black text-sm uppercase tracking-widest transform -rotate-3">
-                        ✓ PAID
-                    </div>
+                <div id="print-stamp-box" style="margin-bottom:12px;">
+                    <!-- Injected via JS -->
                 </div>
-
-                <div id="print-inv-note" class="text-xs text-slate-500 mt-4 max-w-xs">
-                    Note: Repair Ticket #REP-20261010-22B3 - Spare parts used for des
-                </div>
+                <div id="print-inv-note" style="font-size:11px; color:#64748b; max-width:260px; line-height:1.5;"></div>
             </div>
 
-            <!-- Financial Summary -->
-            <div class="w-56 space-y-1.5 text-xs">
-                <div class="flex justify-between text-slate-600">
+            <!-- Right: Financial Summary -->
+            <div style="width:200px;">
+                <div style="display:flex; justify-content:space-between; font-size:12px; color:#475569; margin-bottom:4px;">
                     <span>Subtotal</span>
-                    <span id="print-subtotal" class="font-bold text-slate-900">$14.00</span>
+                    <span id="print-subtotal" style="font-weight:700; color:#1e293b;">$14.00</span>
                 </div>
-                <div class="flex justify-between items-center bg-[#c00000] text-white px-3 py-1.5 rounded-lg font-black text-sm">
+                <div style="display:flex; justify-content:space-between; align-items:center; background:#c00000; color:#fff; padding:7px 12px; border-radius:6px; font-weight:900; font-size:14px; margin-bottom:5px;">
                     <span>Total</span>
                     <span id="print-total">$14.00</span>
                 </div>
-                <div class="flex justify-between text-emerald-600 font-bold">
+                <div style="display:flex; justify-content:space-between; font-size:12px; color:#059669; font-weight:700; margin-bottom:4px;">
                     <span>Paid</span>
                     <span id="print-paid">$14.00</span>
                 </div>
-                <div class="flex justify-between text-slate-800 font-bold">
-                    <span>Balance</span>
-                    <span id="print-balance">$0.00</span>
+                <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:700;">
+                    <span style="color:#1e293b;">Balance</span>
+                    <span id="print-balance" style="color:#059669;">$0.00</span>
                 </div>
             </div>
         </div>
 
-        <!-- Signatures -->
-        <div class="flex items-center justify-between pt-12 border-t border-slate-200">
-            <div class="text-center w-48">
-                <div class="border-t border-slate-400 pt-1 text-[10px] uppercase font-bold text-slate-500">
-                    CUSTOMER SIGNATURE
-                </div>
+        <!-- ── SIGNATURES ── -->
+        <div style="display:flex; justify-content:space-between; align-items:flex-end; padding-top:36px; border-top:1px solid #cbd5e1;">
+            <div style="text-align:center; width:180px;">
+                <div style="border-top:1px solid #94a3b8; padding-top:5px; font-size:9px; font-weight:800; color:#64748b; text-transform:uppercase; letter-spacing:1px;">CUSTOMER SIGNATURE</div>
             </div>
-            <div class="text-center w-48">
-                <div class="border-t border-slate-400 pt-1 text-[10px] uppercase font-bold text-slate-500">
-                    AUTHORIZED SIGNATURE
-                </div>
+            <div style="text-align:center; width:180px;">
+                <div style="border-top:1px solid #94a3b8; padding-top:5px; font-size:9px; font-weight:800; color:#64748b; text-transform:uppercase; letter-spacing:1px;">AUTHORIZED SIGNATURE</div>
             </div>
         </div>
 
-        <!-- Footer -->
-        <div class="border-t-2 border-[#c00000] pt-3 text-center text-[10px] text-slate-500 space-y-0.5">
+        <!-- ── FOOTER ── -->
+        <div style="border-top:2px solid #c00000; margin-top:20px; padding-top:10px; text-align:center; font-size:10px; color:#64748b; line-height:1.8;">
             <div>
-                <span class="font-black text-[#c00000]">AMAANI ELECTRONICS</span> • Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah
+                <span style="font-weight:900; color:#c00000;">CAALAMI ELECTRONICS</span>
+                &nbsp;•&nbsp;
+                <em>Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</em>
             </div>
             <div>
-                Tel: 634547497 / 0634515815 &nbsp;|&nbsp; 
-                <span class="font-bold text-emerald-600">ZAAD: 509900</span> &nbsp;|&nbsp; 
-                <span class="font-bold text-amber-600">eDahab: 721118</span>
+                Tel: 634547497 / 0634515815 &nbsp;|&nbsp;
+                <span style="font-weight:700; color:#059669;">ZAAD: 509900</span>
+                &nbsp;|&nbsp;
+                <span style="font-weight:700; color:#d97706;">eDahab: 721118</span>
             </div>
-            <div class="text-slate-400">
-                Mahadsanid • Powered By Taam Solutions
+            <div style="color:#94a3b8; font-size:9px; margin-top:2px;">
+                Mahadsanid &nbsp;•&nbsp; Powered By Taam Solutions
             </div>
         </div>
+
     </div>
 </div>
 
@@ -852,7 +849,7 @@ function printInvoiceFromCurrentModal() {
 }
 
 
-// ── 2. VIEW / PRINT INVOICE (Screenshot 1) ──────────────────────────────────
+// ── 2. VIEW / PRINT INVOICE ──────────────────────────────────────────────────
 function printInvoiceDirect(txKey) {
     const data = transMap[txKey];
     if (!data) {
@@ -860,62 +857,89 @@ function printInvoiceDirect(txKey) {
         return;
     }
 
-    document.getElementById('print-inv-num').textContent = data.cleanTx;
-    document.getElementById('print-inv-date').textContent = data.date;
-    document.getElementById('print-inv-method').textContent = data.paymentMethod || 'Cash';
-    document.getElementById('print-inv-customer').textContent = data.customerName || 'DAAHIR CADUUR';
-    document.getElementById('print-inv-cashier').textContent = data.cashier || 'Admin';
-    document.getElementById('print-inv-branch').textContent = data.branch || 'Boorama Branch';
+    const paid    = parseFloat(data.paidAmount) || 0;
+    const total   = parseFloat(data.totalSale)  || 0;
+    const balance = parseFloat(data.balance)    || 0;
 
-    // Populate items
+    // Format date nicely  e.g. 10/10/2026
+    let dateStr = data.date || '';
+    try {
+        const d = new Date(dateStr);
+        if (!isNaN(d.getTime())) {
+            dateStr = d.toLocaleDateString('en-GB', { day:'2-digit', month:'2-digit', year:'numeric' });
+        }
+    } catch(e) {}
+
+    document.getElementById('print-inv-num').textContent      = data.cleanTx;
+    document.getElementById('print-inv-date').textContent     = dateStr;
+    document.getElementById('print-inv-method').textContent   = data.paymentMethod || 'Cash';
+    document.getElementById('print-inv-customer').textContent = (data.customerName || 'Walk-In Customer').toUpperCase();
+    document.getElementById('print-inv-cashier').textContent  = data.cashier || 'Admin';
+    document.getElementById('print-inv-branch').textContent   = data.branch  || 'Boorama Branch';
+
+    // ── Populate items ──
     const tbody = document.getElementById('print-inv-items-body');
     tbody.innerHTML = '';
     if (data.items && data.items.length > 0) {
         data.items.forEach((item, idx) => {
             const tr = document.createElement('tr');
+            tr.style.cssText = 'border-bottom:1px solid #f1f5f9;';
             tr.innerHTML = `
-                <td class="py-2 px-3 text-center text-slate-500 font-bold">${idx + 1}</td>
-                <td class="py-2 px-4 font-bold text-slate-900">${esc(item.name)}</td>
-                <td class="py-2 px-3 text-center">${item.qty} ${esc(item.unit)}</td>
-                <td class="py-2 px-4 text-right font-bold">$${parseFloat(item.soldPrice).toFixed(2)}</td>
-                <td class="py-2 px-4 text-right font-black">$${parseFloat(item.totalPrice).toFixed(2)}</td>
+                <td style="padding:8px 10px; text-align:center; color:#94a3b8; font-weight:700;">${idx + 1}</td>
+                <td style="padding:8px 10px; font-weight:700; color:#0f172a;">${esc(item.name)}</td>
+                <td style="padding:8px 10px; text-align:center; color:#334155;">${item.qty} ${esc(item.unit)}</td>
+                <td style="padding:8px 10px; text-align:right; font-weight:700; color:#334155;">$${parseFloat(item.soldPrice).toFixed(2)}</td>
+                <td style="padding:8px 10px; text-align:right; font-weight:900; color:#1e293b;">$${parseFloat(item.totalPrice).toFixed(2)}</td>
             `;
             tbody.appendChild(tr);
         });
-    }
-
-    // Stamp
-    const stampBox = document.getElementById('print-stamp-box');
-    if (data.balance <= 0) {
-        stampBox.innerHTML = `
-            <div class="inline-flex items-center gap-1.5 border-2 border-dashed border-emerald-500 text-emerald-600 bg-emerald-50/50 rounded-xl px-4 py-2 font-black text-sm uppercase tracking-widest transform -rotate-3">
-                ✓ PAID
-            </div>
-        `;
     } else {
-        stampBox.innerHTML = `
-            <div class="inline-flex items-center gap-1.5 border-2 border-dashed border-amber-500 text-amber-600 bg-amber-50/50 rounded-xl px-4 py-2 font-black text-sm uppercase tracking-widest transform -rotate-3">
-                🕒 PARTIAL
-            </div>
-        `;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td colspan="5" style="padding:16px; text-align:center; color:#94a3b8; font-style:italic;">No items recorded.</td>`;
+        tbody.appendChild(tr);
     }
 
-    // Note
-    document.getElementById('print-inv-note').textContent = data.notes ? ('Note: ' + data.notes) : 'Note: Sales Transaction Receipt';
+    // ── Payment Status Stamp (3 tiers) ──
+    const stampBox = document.getElementById('print-stamp-box');
+    if (paid <= 0) {
+        // NOT PAID — red
+        stampBox.innerHTML = `
+            <div style="display:inline-flex; align-items:center; gap:6px; border:2px dashed #dc2626; color:#dc2626; background:rgba(254,226,226,0.5); border-radius:12px; padding:8px 20px; font-weight:900; font-size:13px; text-transform:uppercase; letter-spacing:2px; transform:rotate(-3deg);">
+                ✕ NOT PAID
+            </div>`;
+    } else if (paid > 0 && balance > 0) {
+        // PARTIAL — orange
+        stampBox.innerHTML = `
+            <div style="display:inline-flex; align-items:center; gap:6px; border:2px dashed #f97316; color:#ea580c; background:rgba(255,237,213,0.5); border-radius:12px; padding:8px 20px; font-weight:900; font-size:13px; text-transform:uppercase; letter-spacing:2px; transform:rotate(-3deg);">
+                ⏳ PARTIAL
+            </div>`;
+    } else {
+        // PAID — green
+        stampBox.innerHTML = `
+            <div style="display:inline-flex; align-items:center; gap:6px; border:2px dashed #059669; color:#059669; background:rgba(209,250,229,0.5); border-radius:12px; padding:8px 20px; font-weight:900; font-size:13px; text-transform:uppercase; letter-spacing:2px; transform:rotate(-3deg);">
+                ✓ PAID
+            </div>`;
+    }
 
-    // Totals
+    // ── Note ──
+    document.getElementById('print-inv-note').textContent =
+        data.notes ? ('Note: ' + data.notes) : '';
+
+    // ── Totals ──
     document.getElementById('print-subtotal').textContent = '$' + parseFloat(data.subtotal).toFixed(2);
-    document.getElementById('print-total').textContent = '$' + parseFloat(data.totalSale).toFixed(2);
-    document.getElementById('print-paid').textContent = '$' + parseFloat(data.paidAmount).toFixed(2);
-    document.getElementById('print-balance').textContent = '$' + parseFloat(data.balance).toFixed(2);
+    document.getElementById('print-total').textContent    = '$' + total.toFixed(2);
+    document.getElementById('print-paid').textContent     = '$' + paid.toFixed(2);
 
-    // Show printable sheet and trigger print
+    // Balance color: green if zero, red if owing
+    const balanceEl = document.getElementById('print-balance');
+    balanceEl.textContent = '$' + balance.toFixed(2);
+    balanceEl.style.color = balance <= 0 ? '#059669' : '#dc2626';
+
+    // ── Show and print ──
     const printContainer = document.getElementById('invoice-print-container');
     printContainer.classList.remove('hidden');
     window.print();
-    setTimeout(() => {
-        printContainer.classList.add('hidden');
-    }, 1000);
+    setTimeout(() => { printContainer.classList.add('hidden'); }, 1000);
 }
 
 
