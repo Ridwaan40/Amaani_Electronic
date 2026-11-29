@@ -23,187 +23,311 @@ $pStmt->execute([$jobId]);
 $parts = $pStmt->fetchAll(PDO::FETCH_ASSOC);
 
 $balanceDue = max(0, floatval($job['total_amount']) - floatval($job['paid_amount']));
+$sparesTotal = array_sum(array_column($parts, 'total'));
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Repair Ticket #<?= htmlspecialchars($job['job_number']) ?> - AMAANI ELECTRONICS</title>
-    <!-- Tailwind CSS -->
+    <title>Repair Ticket #<?= htmlspecialchars($job['job_number']) ?> - CAALAMI ELECTRONICS</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <style>
+        @page { size: A4; margin: 10mm; }
         @media print {
-            body { -webkit-print-color-adjust: exact; print-color-adjust: exact; background: white; }
+            body {
+                -webkit-print-color-adjust: exact;
+                print-color-adjust: exact;
+                background: white !important;
+                padding: 0 !important;
+            }
             .no-print { display: none !important; }
+            #ticket-card {
+                box-shadow: none !important;
+                border: none !important;
+                border-radius: 0 !important;
+                max-width: 100% !important;
+            }
         }
+        body { font-family: 'Segoe UI', Arial, sans-serif; }
     </style>
 </head>
-<body class="bg-slate-100 min-h-screen p-4 sm:p-6 flex flex-col items-center">
-    
-    <!-- Action Bar -->
-    <div class="no-print w-full max-w-2xl mb-4 flex items-center justify-between">
-        <a href="repairs.php" class="px-4 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 font-bold text-xs hover:bg-slate-50 shadow-xs flex items-center gap-1.5">
-            &larr; Back to Repair List
+<body class="bg-slate-100 min-h-screen p-4 sm:p-8 flex flex-col items-center">
+
+    <!-- No-print Action Bar -->
+    <div class="no-print w-full max-w-3xl mb-5 flex items-center justify-between">
+        <a href="repairs.php"
+           class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white border border-slate-200 text-slate-700 font-semibold text-sm hover:bg-slate-50 shadow-sm transition">
+            &larr; Back to Repairs
         </a>
-        <div class="flex items-center gap-2">
-            <button onclick="window.print()" class="px-5 py-2 rounded-xl bg-[#c00000] hover:bg-red-700 text-white font-bold text-xs shadow-md shadow-red-900/30 flex items-center gap-1.5 cursor-pointer">
-                <span>Print Ticket / Receipt</span>
-            </button>
-            <a href="create_repair.php" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs shadow-xs">
-                + New Ticket
-            </a>
-        </div>
+        <button onclick="window.print()"
+                class="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-[#c00000] hover:bg-red-700 text-white font-bold text-sm shadow-md transition cursor-pointer">
+            🖨 Print Job Ticket
+        </button>
     </div>
 
-    <!-- Printable Ticket Container -->
-    <div id="printable-receipt" class="w-full max-w-2xl bg-white rounded-2xl border border-slate-200 shadow-xl p-6 sm:p-8 space-y-6">
-        
-        <!-- Header & Logo -->
-        <div class="flex items-start justify-between border-b pb-4 border-slate-200">
-            <div class="flex items-center gap-3">
-                <img src="assets/images/amaani-logo.jpg" alt="Amaani Electronics" class="h-12 w-auto object-contain">
-                <div>
-                    <h1 class="text-base font-black text-[#c00000] uppercase tracking-wider">AMAANI ELECTRONICS</h1>
-                    <p class="text-xs text-slate-500 font-semibold uppercase">Supermarket &amp; Electronics &bull; Repair Center</p>
-                    <p class="text-[11px] text-slate-400">Boorama Branch &bull; Tel: +252 63 4531454</p>
+    <!-- Printable Ticket Card -->
+    <div id="ticket-card" class="w-full max-w-3xl bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden">
+
+        <!-- ═══════════════════ HEADER ═══════════════════ -->
+        <div class="px-7 pt-6 pb-4 border-b-2 border-slate-200">
+            <div class="flex items-start justify-between">
+                <!-- Left: Logo + Company Info -->
+                <div class="flex items-center gap-4">
+                    <img src="assets/images/amaani-logo.jpg"
+                         alt="Amaani Logo"
+                         class="h-16 w-auto object-contain">
+                    <div>
+                        <h1 class="text-xl font-black text-[#c00000] tracking-wide uppercase leading-tight">
+                            CAALAMI ELECTRONICS
+                        </h1>
+                        <p class="text-[11px] text-slate-500 font-medium mt-0.5">
+                            Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga
+                        </p>
+                        <p class="text-[11px] text-slate-500 mt-0.5">
+                            Tel: 634547497 &bull; 0634515815
+                        </p>
+                        <p class="text-[11px] text-slate-500">
+                            ZAAD: 509900 &nbsp; e-Dahab: 721118
+                        </p>
+                    </div>
                 </div>
-            </div>
-            <div class="text-right">
-                <span class="inline-block px-3 py-1 rounded-full bg-red-100 text-[#c00000] font-black text-xs uppercase tracking-wider">
-                    Repair Ticket
-                </span>
-                <p class="text-sm font-black text-slate-900 mt-1 font-mono"><?= htmlspecialchars($job['job_number']) ?></p>
-                <p class="text-[11px] text-slate-400">Date: <?= date('d M Y, h:i A', strtotime($job['created_at'])) ?></p>
+                <!-- Right: Title + Ticket # + Date -->
+                <div class="text-right">
+                    <div class="text-lg font-black text-amber-500 uppercase tracking-widest leading-tight">
+                        REPAIR JOB SHEET
+                    </div>
+                    <div class="mt-2 text-[11px] text-slate-700 font-semibold leading-relaxed">
+                        <div>
+                            <span class="text-slate-500 font-medium">TICKET #:</span>
+                            <span class="font-black text-slate-800 tracking-wide">
+                                <?= htmlspecialchars($job['job_number']) ?>
+                            </span>
+                        </div>
+                        <div>
+                            <span class="text-slate-500 font-medium">DATE:</span>
+                            <span class="font-bold text-slate-800">
+                                <?= date('d M Y', strtotime($job['intake_date'] ?: $job['created_at'])) ?>
+                            </span>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
 
-        <!-- Customer & Device Details Grid -->
-        <div class="grid grid-cols-2 gap-4 text-xs">
-            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
-                <span class="text-[10px] font-black uppercase text-slate-400 tracking-wider block">Customer Information</span>
-                <p class="font-bold text-slate-800 text-sm"><?= htmlspecialchars($job['customer_name']) ?></p>
-                <p class="text-slate-600">Phone: <span class="font-medium"><?= htmlspecialchars($job['customer_phone'] ?: 'N/A') ?></span></p>
+        <!-- ═══════════════════ CUSTOMER + DEVICE INFO ═══════════════════ -->
+        <div class="px-7 py-4 grid grid-cols-2 gap-4 border-b border-slate-200">
+            <!-- Customer Details -->
+            <div class="border border-slate-200 rounded-xl p-4 bg-slate-50/50">
+                <div class="flex items-center gap-2 mb-3">
+                    <span class="text-slate-500 text-xs">👤</span>
+                    <span class="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                        CUSTOMER DETAILS
+                    </span>
+                </div>
+                <table class="text-xs w-full border-separate" style="border-spacing: 0 4px;">
+                    <tr>
+                        <td class="text-slate-500 font-medium pr-2 w-16">Name:</td>
+                        <td class="font-bold text-slate-800 text-right">
+                            <?= htmlspecialchars($job['customer_name'] ?: 'N/A') ?>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="text-slate-500 font-medium pr-2">Phone:</td>
+                        <td class="font-bold text-slate-800 text-right">
+                            <?= htmlspecialchars($job['customer_phone'] ?: 'N/A') ?>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="text-slate-500 font-medium pr-2">Address:</td>
+                        <td class="font-bold text-slate-800 text-right">
+                            <?= htmlspecialchars($job['branch'] ?: 'N/A') ?>
+                        </td>
+                    </tr>
+                </table>
             </div>
-            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
-                <span class="text-[10px] font-black uppercase text-slate-400 tracking-wider block">Device Details</span>
-                <p class="font-bold text-slate-800 text-sm"><?= htmlspecialchars($job['device_model']) ?> <?= !empty($job['brand']) ? '(' . htmlspecialchars($job['brand']) . ')' : '' ?></p>
-                <p class="text-slate-600">IMEI/SN: <span class="font-mono"><?= htmlspecialchars($job['serial_imei'] ?: 'N/A') ?></span></p>
-                <?php if (!empty($job['passcode'])): ?>
-                    <p class="text-slate-600">Screen Lock/PIN: <span class="font-mono font-bold text-red-600"><?= htmlspecialchars($job['passcode']) ?></span></p>
+
+            <!-- Device Information -->
+            <div class="border border-slate-200 rounded-xl p-4 bg-slate-50/50">
+                <div class="flex items-center gap-2 mb-3">
+                    <span class="text-slate-500 text-xs">📱</span>
+                    <span class="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                        DEVICE INFORMATION
+                    </span>
+                </div>
+                <table class="text-xs w-full border-separate" style="border-spacing: 0 4px;">
+                    <tr>
+                        <td class="text-slate-500 font-medium pr-2 whitespace-nowrap">Device &amp; Brand:</td>
+                        <td class="font-bold text-slate-800 text-right">
+                            <?= htmlspecialchars(trim(($job['device_model'] ?? '') . ' ' . ($job['brand'] ?? ''))) ?: 'N/A' ?>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="text-slate-500 font-medium pr-2 whitespace-nowrap">Model / IMEI:</td>
+                        <td class="font-bold text-slate-800 text-right">
+                            <?= htmlspecialchars($job['serial_imei'] ?: 'N/A') ?>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="text-slate-500 font-medium pr-2">Technician:</td>
+                        <td class="font-bold text-slate-800 text-right">
+                            <?= htmlspecialchars($job['technician_name'] ?: 'General Lab') ?>
+                        </td>
+                    </tr>
+                </table>
+            </div>
+        </div>
+
+        <!-- ═══════════════════ REPORTED FAULT & DIAGNOSIS ═══════════════════ -->
+        <div class="px-7 py-4 border-b border-slate-200">
+            <div class="flex items-center gap-2 mb-3">
+                <span class="text-red-500 text-xs">⚠️</span>
+                <span class="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                    REPORTED FAULT &amp; INSPECTION DIAGNOSIS
+                </span>
+            </div>
+            <div class="space-y-2 text-xs">
+                <p class="text-slate-800">
+                    <span class="font-bold text-[#c00000]">Problem Reported:</span>
+                    <?= nl2br(htmlspecialchars($job['reported_problem'] ?: 'N/A')) ?>
+                </p>
+                <?php if (!empty($job['diagnostic_notes'])): ?>
+                <p class="text-amber-700">
+                    <span class="font-bold">Diagnostic Notes:</span>
+                    <?= nl2br(htmlspecialchars($job['diagnostic_notes'])) ?>
+                </p>
                 <?php endif; ?>
             </div>
         </div>
 
-        <!-- Diagnostics & Problem Details -->
-        <div class="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200/80 text-xs space-y-1.5">
-            <span class="text-[10px] font-black uppercase text-amber-800 tracking-wider block">Reported Problem &amp; Diagnosis</span>
-            <p class="text-slate-800 font-medium"><?= nl2br(htmlspecialchars($job['reported_problem'])) ?></p>
-            <?php if (!empty($job['diagnostic_notes'])): ?>
-                <div class="pt-1 border-t border-amber-200/60 text-[11px] text-amber-900">
-                    <strong>Inspection Notes:</strong> <?= nl2br(htmlspecialchars($job['diagnostic_notes'])) ?>
-                </div>
-            <?php endif; ?>
-        </div>
-
-        <!-- Assigned Technician & Timeline -->
-        <div class="grid grid-cols-3 gap-3 text-xs border border-slate-200 rounded-xl p-3 bg-white">
-            <div>
-                <span class="text-[10px] font-bold text-slate-400 block uppercase">Assigned Tech</span>
-                <span class="font-bold text-slate-800"><?= htmlspecialchars($job['technician_name'] ?: 'Unassigned') ?></span>
-            </div>
-            <div>
-                <span class="text-[10px] font-bold text-slate-400 block uppercase">Intake Date</span>
-                <span class="font-bold text-slate-800"><?= date('d M Y', strtotime($job['intake_date'])) ?></span>
-            </div>
-            <div>
-                <span class="text-[10px] font-bold text-slate-400 block uppercase">Status</span>
-                <span class="font-black text-[#c00000]"><?= htmlspecialchars($job['status']) ?></span>
-            </div>
-        </div>
-
-        <!-- Charges Breakdown Table -->
-        <div class="border border-slate-200 rounded-xl overflow-hidden text-xs">
-            <table class="w-full text-left">
-                <thead class="bg-slate-50 text-slate-500 font-bold uppercase text-[10px] border-b border-slate-200">
-                    <tr>
-                        <th class="py-2.5 px-3">Description</th>
-                        <th class="py-2.5 px-3 w-16 text-center">Qty</th>
-                        <th class="py-2.5 px-3 w-24 text-right">Rate</th>
-                        <th class="py-2.5 px-3 w-24 text-right">Total</th>
+        <!-- ═══════════════════ PARTS & SERVICES TABLE ═══════════════════ -->
+        <div class="px-7 py-4 border-b border-slate-200">
+            <table class="w-full text-xs rounded-xl overflow-hidden border border-slate-200">
+                <!-- Red Header -->
+                <thead>
+                    <tr class="bg-[#c00000] text-white">
+                        <th class="py-2.5 px-3 text-left font-bold w-8">#</th>
+                        <th class="py-2.5 px-3 text-left font-bold">SERVICE &amp; SPARE PARTS DESCRIPTION</th>
+                        <th class="py-2.5 px-3 text-center font-bold w-14">QTY</th>
+                        <th class="py-2.5 px-3 text-right font-bold w-24">UNIT ($)</th>
+                        <th class="py-2.5 px-3 text-right font-bold w-24">TOTAL ($)</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                    <?php if (!empty($job['service_name']) || $job['service_cost'] > 0): ?>
-                        <tr>
-                            <td class="py-2.5 px-3 font-bold text-slate-800">
-                                Service &amp; Labor: <?= htmlspecialchars($job['service_name'] ?: 'General Repair') ?>
-                            </td>
-                            <td class="py-2.5 px-3 text-center">1</td>
-                            <td class="py-2.5 px-3 text-right text-slate-600">$<?= number_format($job['service_cost'], 2) ?></td>
-                            <td class="py-2.5 px-3 text-right font-bold text-slate-800">$<?= number_format($job['service_cost'], 2) ?></td>
-                        </tr>
+                    <?php
+                    $rowNum = 1;
+                    // Service row (if service cost > 0)
+                    if (!empty($job['service_name']) || floatval($job['service_cost']) > 0):
+                    ?>
+                    <tr class="hover:bg-slate-50/50">
+                        <td class="py-3 px-3 text-slate-500 font-semibold"><?= $rowNum++ ?></td>
+                        <td class="py-3 px-3">
+                            <span class="font-semibold text-slate-800">
+                                <?= htmlspecialchars($job['service_name'] ?: 'General Repair Service') ?>
+                            </span>
+                            <span class="ml-2 text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-medium">
+                                Labor &amp; Service
+                            </span>
+                        </td>
+                        <td class="py-3 px-3 text-center text-slate-700">1</td>
+                        <td class="py-3 px-3 text-right text-slate-700">$<?= number_format($job['service_cost'], 2) ?></td>
+                        <td class="py-3 px-3 text-right font-bold text-slate-800">$<?= number_format($job['service_cost'], 2) ?></td>
+                    </tr>
                     <?php endif; ?>
+
                     <?php foreach ($parts as $p): ?>
-                        <tr>
-                            <td class="py-2.5 px-3 text-slate-700">
-                                Spare Part: <?= htmlspecialchars($p['part_name']) ?>
-                            </td>
-                            <td class="py-2.5 px-3 text-center"><?= $p['qty'] ?></td>
-                            <td class="py-2.5 px-3 text-right text-slate-600">$<?= number_format($p['price'], 2) ?></td>
-                            <td class="py-2.5 px-3 text-right font-bold text-slate-800">$<?= number_format($p['total'], 2) ?></td>
-                        </tr>
+                    <tr class="hover:bg-slate-50/50">
+                        <td class="py-3 px-3 text-slate-500 font-semibold"><?= $rowNum++ ?></td>
+                        <td class="py-3 px-3">
+                            <span class="font-semibold text-slate-800">
+                                <?= htmlspecialchars($p['part_name']) ?>
+                            </span>
+                            <span class="ml-2 text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full font-medium">
+                                Inventory Replacement Part
+                            </span>
+                        </td>
+                        <td class="py-3 px-3 text-center text-slate-700"><?= intval($p['qty']) ?></td>
+                        <td class="py-3 px-3 text-right text-slate-700">$<?= number_format($p['price'], 2) ?></td>
+                        <td class="py-3 px-3 text-right font-bold text-slate-800">$<?= number_format($p['total'], 2) ?></td>
+                    </tr>
                     <?php endforeach; ?>
+
+                    <?php if ($rowNum === 1): ?>
+                    <tr>
+                        <td colspan="5" class="py-6 text-center text-slate-400 italic text-xs">
+                            No services or parts recorded.
+                        </td>
+                    </tr>
+                    <?php endif; ?>
                 </tbody>
             </table>
         </div>
 
-        <!-- Totals & Balances -->
-        <div class="flex justify-end text-xs">
-            <div class="w-64 space-y-1.5">
+        <!-- ═══════════════════ FINANCIAL SUMMARY ═══════════════════ -->
+        <div class="px-7 py-4 border-b border-slate-200 flex justify-end">
+            <div class="w-72 space-y-1.5 text-xs">
                 <div class="flex justify-between text-slate-600">
-                    <span>Subtotal:</span>
-                    <span class="font-bold text-slate-800">$<?= number_format($job['service_cost'] + $job['parts_cost'], 2) ?></span>
+                    <span>Spare Parts Total:</span>
+                    <span class="font-semibold text-slate-800">
+                        $<?= number_format($sparesTotal, 2) ?>
+                    </span>
                 </div>
-                <?php if ($job['discount'] > 0): ?>
-                    <div class="flex justify-between text-emerald-600 font-bold">
-                        <span>Discount:</span>
-                        <span>-$<?= number_format($job['discount'], 2) ?></span>
-                    </div>
+                <?php if (floatval($job['discount']) > 0): ?>
+                <div class="flex justify-between text-emerald-600">
+                    <span>Discount:</span>
+                    <span class="font-bold">-$<?= number_format($job['discount'], 2) ?></span>
+                </div>
                 <?php endif; ?>
-                <div class="flex justify-between text-sm font-black border-t pt-1.5 border-slate-200">
-                    <span>Grand Total:</span>
-                    <span class="text-[#c00000]">$<?= number_format($job['total_amount'], 2) ?></span>
+                <div class="flex justify-between items-center border-t border-slate-200 pt-2 mt-1">
+                    <span class="font-black text-slate-800 text-sm">Total Amount:</span>
+                    <span class="font-black text-[#c00000] text-sm">
+                        $<?= number_format($job['total_amount'], 2) ?>
+                    </span>
                 </div>
                 <div class="flex justify-between text-slate-600">
                     <span>Amount Paid:</span>
-                    <span class="font-bold text-emerald-600">$<?= number_format($job['paid_amount'], 2) ?></span>
+                    <span class="font-bold text-emerald-600">
+                        $<?= number_format($job['paid_amount'], 2) ?>
+                    </span>
                 </div>
-                <div class="flex justify-between font-black text-xs border-t pt-1 border-slate-200">
-                    <span>Balance Due:</span>
-                    <span class="<?= $balanceDue > 0 ? 'text-red-600' : 'text-emerald-600' ?>">
-                        <?= $balanceDue > 0 ? '$' . number_format($balanceDue, 2) : 'PAID IN FULL' ?>
+                <div class="flex justify-between border-t border-slate-200 pt-1.5">
+                    <span class="font-black text-slate-800">Balance Due:</span>
+                    <span class="font-black <?= $balanceDue > 0 ? 'text-[#c00000]' : 'text-emerald-600' ?>">
+                        $<?= number_format($balanceDue, 2) ?>
                     </span>
                 </div>
             </div>
         </div>
 
-        <!-- Terms & Signature -->
-        <div class="pt-4 border-t border-slate-200 text-[10px] text-slate-400 space-y-4">
-            <p>
-                <strong>Terms &amp; Conditions:</strong> Fadlan hayso ticket-kan marka aad alaabta qaadanayso. Wax dammaanad ah lagama bixinayo xogta (data) ku jirta qalabka, fadlan samee backup. Qalabkii aan lagala bixin 30 maalmood gudahood mas'uul kama noqon doonto shirkaddu.
-            </p>
-            <div class="flex items-center justify-between pt-6">
-                <div class="text-center w-40 border-t border-slate-300 pt-1">
-                    Customer Signature
+        <!-- ═══════════════════ REPAIR TERMS ═══════════════════ -->
+        <div class="px-7 py-4 border-b border-slate-200">
+            <div class="border border-amber-400 rounded-xl bg-amber-50 px-4 py-3">
+                <p class="text-[11px] font-bold text-amber-700 mb-2">Repair Terms &amp; Customer Agreement:</p>
+                <ul class="text-[11px] text-slate-700 space-y-1 list-disc list-inside">
+                    <li>Customer is responsible for backing up all personal data before leaving the device. Company is not liable for data loss.</li>
+                    <li>Devices uncollected after 30 days of completion notification may be disposed of to recover service expenses.</li>
+                    <li>Replacement parts include our standard 30-day testing warranty against defects (excludes physical or liquid damage).</li>
+                </ul>
+            </div>
+        </div>
+
+        <!-- ═══════════════════ SIGNATURES ═══════════════════ -->
+        <div class="px-7 py-6">
+            <div class="grid grid-cols-2 gap-12 text-xs text-slate-600 text-center">
+                <div>
+                    <div class="border-t-2 border-dashed border-slate-400 pt-3 font-black text-slate-700 uppercase tracking-wide text-[11px]">
+                        CUSTOMER SIGNATURE &amp; ACCEPTANCE
+                    </div>
                 </div>
-                <div class="text-center w-40 border-t border-slate-300 pt-1">
-                    Authorized Staff / Tech
+                <div>
+                    <div class="border-t-2 border-dashed border-slate-400 pt-3 font-black text-slate-700 uppercase tracking-wide text-[11px]">
+                        AUTHORIZED TECHNICIAN / STORE STAMP
+                    </div>
                 </div>
             </div>
         </div>
 
-    </div>
+    </div><!-- end ticket-card -->
 
 </body>
 </html>
