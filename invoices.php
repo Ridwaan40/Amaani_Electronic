@@ -329,6 +329,23 @@ foreach ($items as $it) {
                         $custPhone = $it['customer_phone'] ?? 'N/A';
                         $payMethod = $it['payment_method'] ?? 'Cash On Hand';
                         $notes = $it['sale_notes'] ?? '';
+                        $paidAmt  = floatval($it['paid_amount'] ?? 0);
+                        $totalSale = floatval($it['total_sale'] ?? $totalPrice);
+                        $balanceAmt = floatval($it['balance'] ?? ($totalSale - $paidAmt));
+                        // Determine pay status
+                        if ($paidAmt <= 0) {
+                            $payStatusClass = 'bg-red-100 text-red-700 border-red-200';
+                            $payStatusLabel = 'CREDIT';
+                            $payStatusDot   = 'bg-red-500';
+                        } elseif ($balanceAmt > 0.009) {
+                            $payStatusClass = 'bg-orange-100 text-orange-700 border-orange-200';
+                            $payStatusLabel = htmlspecialchars($payMethod);
+                            $payStatusDot   = 'bg-orange-500';
+                        } else {
+                            $payStatusClass = 'bg-slate-100 text-slate-700 border-slate-200';
+                            $payStatusLabel = htmlspecialchars($payMethod);
+                            $payStatusDot   = 'bg-emerald-500';
+                        }
                     ?>
                     <tr class="hover:bg-slate-50/80 transition-colors" id="sale-row-<?= $id ?>">
                         <!-- REF -->
@@ -386,9 +403,15 @@ foreach ($items as $it) {
 
                         <!-- METHOD -->
                         <td class="py-3 px-3">
-                            <span class="inline-block bg-slate-100 text-slate-700 px-2 py-0.5 rounded-full text-[11px] font-semibold border border-slate-200">
-                                <?= htmlspecialchars($payMethod) ?>
+                            <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold border <?= $payStatusClass ?>">
+                                <span class="w-1.5 h-1.5 rounded-full <?= $payStatusDot ?>"></span>
+                                <?= $payStatusLabel ?>
                             </span>
+                            <?php if ($balanceAmt > 0.009): ?>
+                            <span class="block text-[10px] text-orange-500 font-semibold mt-0.5">
+                                Due: $<?= number_format($balanceAmt, 2) ?>
+                            </span>
+                            <?php endif; ?>
                         </td>
 
                         <!-- CASHIER -->
