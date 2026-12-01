@@ -404,7 +404,7 @@ $isSalesTransOpen = in_array($currentPage, ['create_sales.php', 'sales_items.php
         </div>
 
         <?php
-        $isReportsOpen = in_array($currentPage, ['repair_report.php', 'sales_report.php']);
+        $isReportsOpen = in_array($currentPage, ['repair_report.php', 'sales_report.php', 'income_statement.php']);
         $reportItems = [
             ['label' => 'Repair Report', 'href' => 'repair_report.php?branch=' . urlencode($currentBranch), 'page' => 'repair_report.php'],
             ['label' => 'Technician Costs Report', 'href' => 'technicians.php?report=costs&branch=' . urlencode($currentBranch), 'page' => ''],
@@ -420,7 +420,7 @@ $isSalesTransOpen = in_array($currentPage, ['create_sales.php', 'sales_items.php
             ['label' => 'Purchase Report', 'href' => '#purchase-report', 'page' => ''],
             ['label' => 'Exchange Report', 'href' => '#exchange-report', 'page' => ''],
             ['label' => 'Balance Sheet', 'href' => '#balance-sheet', 'page' => ''],
-            ['label' => 'Income Statement', 'href' => '#income-statement', 'page' => ''],
+            ['label' => 'Income Statement', 'href' => 'income_statement.php?branch=' . urlencode($currentBranch), 'page' => 'income_statement.php'],
             ['label' => 'Bank Statement Report', 'href' => '#bank-statement-report', 'page' => ''],
             ['label' => 'Finance Activity Report', 'href' => '#finance-activity-report', 'page' => ''],
         ];
