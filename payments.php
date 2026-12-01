@@ -53,7 +53,13 @@ if (isset($_GET['deleted'])) {
 
 // Fetch all unique customers and users for filter dropdowns
 $customersList = $pdo->query("SELECT DISTINCT name FROM customers WHERE name IS NOT NULL AND name != '' ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
-$usersList = $pdo->query("SELECT DISTINCT created_user FROM payments WHERE created_user IS NOT NULL AND created_user != '' ORDER BY created_user ASC")->fetchAll(PDO::FETCH_COLUMN);
+$usersList = $pdo->query(
+    "SELECT DISTINCT u.full_name FROM customer_payments cp "
+    . "JOIN users u ON u.id = cp.created_by "
+    . "WHERE cp.purpose = 'debt_collection' AND cp.direction = 'in' "
+    . "AND cp.status = 'posted' AND u.full_name IS NOT NULL AND u.full_name != '' "
+    . "ORDER BY u.full_name ASC"
+)->fetchAll(PDO::FETCH_COLUMN);
 
 // Filter params
 $filterCust = trim($_GET['customer'] ?? '');
@@ -68,31 +74,35 @@ if ($perPage < 5) $perPage = 10;
 $page = max(1, intval($_GET['page'] ?? 1));
 $offset = ($page - 1) * $perPage;
 
-$whereClauses = ["1=1"];
+$whereClauses = [
+    "cp.purpose = 'debt_collection'",
+    "cp.direction = 'in'",
+    "cp.status = 'posted'",
+];
 $params = [];
 
 if (!empty($filterCust) && $filterCust !== 'All Customers') {
-    $whereClauses[] = "customer_name = ?";
+    $whereClauses[] = "c.name = ?";
     $params[] = $filterCust;
 }
 if (!empty($filterPhone)) {
-    $whereClauses[] = "customer_phone LIKE ?";
+    $whereClauses[] = "c.phone LIKE ?";
     $params[] = "%{$filterPhone}%";
 }
 if (!empty($filterStartDate)) {
-    $whereClauses[] = "DATE(paid_at) >= ?";
+    $whereClauses[] = "cp.payment_date >= ?";
     $params[] = $filterStartDate;
 }
 if (!empty($filterEndDate)) {
-    $whereClauses[] = "DATE(paid_at) <= ?";
+    $whereClauses[] = "cp.payment_date <= ?";
     $params[] = $filterEndDate;
 }
 if (!empty($filterUser) && $filterUser !== 'All Users') {
-    $whereClauses[] = "created_user = ?";
+    $whereClauses[] = "u.full_name = ?";
     $params[] = $filterUser;
 }
 if (!empty($search)) {
-    $whereClauses[] = "(customer_name LIKE ? OR customer_phone LIKE ? OR invoice_number LIKE ? OR payment_method LIKE ?)";
+    $whereClauses[] = "(c.name LIKE ? OR c.phone LIKE ? OR cp.payment_no LIKE ? OR pm.name LIKE ?)";
     $params[] = "%{$search}%";
     $params[] = "%{$search}%";
     $params[] = "%{$search}%";
@@ -102,33 +112,55 @@ if (!empty($search)) {
 $whereSql = implode(" AND ", $whereClauses);
 
 // Count
-$countStmt = $pdo->prepare("SELECT COUNT(*) FROM payments WHERE {$whereSql}");
+$countStmt = $pdo->prepare(
+    "SELECT COUNT(*) FROM customer_payments cp "
+    . "JOIN customers c ON c.id = cp.customer_id "
+    . "LEFT JOIN users u ON u.id = cp.created_by "
+    . "JOIN payment_methods pm ON pm.id = cp.payment_method_id "
+    . "WHERE {$whereSql}"
+);
 $countStmt->execute($params);
 $totalRecords = $countStmt->fetchColumn();
 $totalPages = ceil($totalRecords / $perPage);
 
 // Fetch customers with outstanding debt (balance > 0) applying matching filters
-$debtorWhere = ["balance > 0"];
+$debtorWhere = ["c.current_balance > 0", "c.deleted_at IS NULL"];
 $debtorParams = [];
 if (!empty($filterCust) && $filterCust !== 'All Customers') {
-    $debtorWhere[] = "name = ?";
+    $debtorWhere[] = "c.name = ?";
     $debtorParams[] = $filterCust;
 }
 if (!empty($filterPhone)) {
-    $debtorWhere[] = "phone LIKE ?";
+    $debtorWhere[] = "c.phone LIKE ?";
     $debtorParams[] = "%{$filterPhone}%";
 }
 if (!empty($search)) {
-    $debtorWhere[] = "(name LIKE ? OR phone LIKE ?)";
+    $debtorWhere[] = "(c.name LIKE ? OR c.phone LIKE ?)";
     $debtorParams[] = "%{$search}%";
     $debtorParams[] = "%{$search}%";
 }
-$debtorStmt = $pdo->prepare("SELECT id, name, phone, balance FROM customers WHERE " . implode(" AND ", $debtorWhere) . " ORDER BY balance DESC");
+$debtorStmt = $pdo->prepare(
+    "SELECT c.id, c.name, c.phone, c.current_balance AS balance FROM customers c "
+    . "WHERE " . implode(" AND ", $debtorWhere) . " ORDER BY c.current_balance DESC"
+);
 $debtorStmt->execute($debtorParams);
 $debtors = $debtorStmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Fetch data
-$sql = "SELECT * FROM payments WHERE {$whereSql} ORDER BY id DESC LIMIT {$perPage} OFFSET {$offset}";
+$sql = "
+    SELECT cp.id, cp.payment_no AS invoice_number, c.name AS customer_name, c.phone AS customer_phone,
+        cp.created_at AS paid_at, u.full_name AS created_user,
+        cp.previous_balance, cp.discount_amount AS discount, cp.amount,
+        cp.balance_after AS remaining_balance, pm.name AS payment_method, b.name AS department
+    FROM customer_payments cp
+    JOIN customers c ON c.id = cp.customer_id
+    LEFT JOIN users u ON u.id = cp.created_by
+    JOIN payment_methods pm ON pm.id = cp.payment_method_id
+    JOIN branches b ON b.id = cp.branch_id
+    WHERE {$whereSql}
+    ORDER BY cp.id DESC
+    LIMIT {$perPage} OFFSET {$offset}
+";
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);

@@ -1,154 +1,168 @@
 <?php
+require_once __DIR__ . '/backend/bootstrap.php';
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
 
-// Prepare filters
-$branchCond = $currentBranch === 'All Branches' ? '1=1' : 'branch = ' . $pdo->quote($currentBranch);
-$yearCond = $selectedYear === 'All Years' ? '1=1' : 'year = ' . $pdo->quote($selectedYear);
-$monthCond = $selectedMonth === 'All Months' ? '1=1' : 'month = ' . $pdo->quote($selectedMonth);
+$db = erp_db();
+$user = ErpAuth::requireUser();
 
-// Purchases filters (purchases uses 'warehouse' for branch, purchase_date for date)
-$pBranchCond = $currentBranch === 'All Branches' ? '1=1' : 'warehouse = ' . $pdo->quote($currentBranch);
-$pYearCond = $selectedYear === 'All Years' ? '1=1' : 'YEAR(purchase_date) = ' . $pdo->quote($selectedYear);
-$pMonthCond = $selectedMonth === 'All Months' ? '1=1' : 'MONTHNAME(purchase_date) = ' . $pdo->quote($selectedMonth);
+$branchId = (int) $user['branch_id'];
+$isGlobalView = !empty($user['is_super_admin']) && $currentBranch === 'All Branches';
+if (!$isGlobalView) {
+    $branchStatement = $db->prepare("SELECT id, name FROM branches WHERE name = ? AND status = 'active' LIMIT 1");
+    $branchStatement->bind_param('s', $currentBranch);
+    $branchStatement->execute();
+    $requestedBranch = $branchStatement->get_result()->fetch_assoc();
+    $branchStatement->close();
+    if (
+        $requestedBranch === null
+        || !ErpAuth::canAccessBranch($db, (int) $user['id'], (int) $requestedBranch['id'])
+    ) {
+        $branchId = (int) $user['branch_id'];
+        $currentBranch = (string) $user['branch'];
+    } else {
+        $branchId = (int) $requestedBranch['id'];
+        $currentBranch = (string) $requestedBranch['name'];
+    }
+}
+if (!$isGlobalView) {
+    ErpAuth::requirePermission($db, 'dashboard.view', $branchId);
+}
 
-// Auto-clean any orphaned sales whose items were deleted from sale_items
-$pdo->exec("
-    DELETE FROM sales 
-    WHERE id NOT IN (SELECT DISTINCT sale_id FROM sale_items WHERE sale_id IS NOT NULL AND sale_id > 0)
-    AND invoice_number NOT IN (SELECT DISTINCT transaction_id FROM sale_items WHERE transaction_id IS NOT NULL AND transaction_id != '')
-");
+$yearFilter = preg_match('/^\d{4}$/', (string) $selectedYear) ? (int) $selectedYear : 0;
+$monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+$monthFilter = in_array($selectedMonth, $monthNames, true) ? (int) date('n', strtotime($selectedMonth)) : 0;
+$scope = static function (string $alias, string $dateColumn, bool $includeDate = true) use ($branchId, $isGlobalView, $yearFilter, $monthFilter): string {
+    $where = [];
+    if (!$isGlobalView) {
+        $where[] = $alias . '.branch_id = ' . (int) $branchId;
+    }
+    if ($includeDate && $yearFilter > 0) {
+        $where[] = 'YEAR(' . $alias . '.' . $dateColumn . ') = ' . $yearFilter;
+    }
+    if ($includeDate && $monthFilter > 0) {
+        $where[] = 'MONTH(' . $alias . '.' . $dateColumn . ') = ' . $monthFilter;
+    }
+    return $where ? implode(' AND ', $where) : '1 = 1';
+};
 
-// 1. Fetch Sales KPI metrics (Real live data from sales table)
-$kpiSql = "SELECT 
-    COALESCE(SUM(total_sale), 0) as total_sales,
-    COALESCE(SUM(paid_amount), 0) as total_paid,
-    COALESCE(SUM(total_sale - paid_amount), 0) as total_debt,
-    COUNT(*) as total_invoices,
-    COUNT(CASE WHEN paid_amount < total_sale AND return_date < CURDATE() THEN 1 END) as overdue_count
-    FROM sales WHERE $branchCond AND $yearCond AND $monthCond";
-$kpi = $pdo->query($kpiSql)->fetch();
+$salesScope = $scope('s', 'sale_date');
+$purchaseScope = $scope('p', 'purchase_date');
+$repairScope = $scope('r', 'intake_date');
+$expenseScope = $scope('e', 'expense_date');
+$kpi = $db->query(
+    "SELECT COALESCE(SUM(s.net_total), 0) AS total_sales, "
+    . "COALESCE(SUM(s.paid_amount), 0) AS total_paid, "
+    . "COALESCE(SUM(s.balance_amount), 0) AS total_debt, COUNT(*) AS total_invoices "
+    . "FROM sales s WHERE {$salesScope} AND s.status = 'completed'"
+)->fetch_assoc();
 
-$salesRevenueVal = floatval($kpi['total_sales']);
-$invoicesBilledCount = intval($kpi['total_invoices']);
-$paymentsCollectedVal = floatval($kpi['total_paid']);
+$salesRevenueVal = (float) $kpi['total_sales'];
+$invoicesBilledCount = (int) $kpi['total_invoices'];
+$paymentsCollectedVal = (float) $kpi['total_paid'];
+$customerStatement = $db->prepare(
+    'SELECT COALESCE(SUM(current_balance), 0) AS total_debt, COUNT(*) AS total_customers '
+    . 'FROM customers WHERE status = \'active\' AND deleted_at IS NULL '
+    . ($isGlobalView ? '' : 'AND home_branch_id = ?')
+);
+if (!$isGlobalView) {
+    $customerStatement->bind_param('i', $branchId);
+}
+$customerStatement->execute();
+$custData = $customerStatement->get_result()->fetch_assoc();
+$customerStatement->close();
+$custLedgerDebt = (float) $custData['total_debt'];
+$activeCustomersCount = (int) $custData['total_customers'];
+$customerReceivablesVal = $custLedgerDebt;
+$customerDueVal = (float) $kpi['total_debt'];
 
-// 2. Fetch Customer Receivables (Real debt balance from customers table & sales table)
-$custSql = "SELECT COALESCE(SUM(balance), 0) as total_debt, COUNT(*) as total_customers FROM customers";
-$custData = $pdo->query($custSql)->fetch();
-$custLedgerDebt = floatval($custData['total_debt']);
-$activeCustomersCount = intval($custData['total_customers']);
+$inventoryScope = $isGlobalView ? '1 = 1' : 'sb.branch_id = ' . $branchId;
+$prodVal = $db->query(
+    "SELECT COUNT(DISTINCT p.id) AS total_products, "
+    . "COALESCE(SUM(sb.qty_on_hand), 0) AS total_units, "
+    . "COALESCE(SUM(sb.qty_on_hand * IF(sb.avg_cost > 0, sb.avg_cost, p.last_cost)), 0) AS total_inventory_cost, "
+    . "COALESCE(SUM(sb.qty_on_hand * COALESCE(bp.retail_price_override, p.retail_price)), 0) AS total_retail_value "
+    . "FROM products p LEFT JOIN stock_balances sb ON sb.product_id = p.id "
+    . "LEFT JOIN branch_products bp ON bp.product_id = p.id AND bp.branch_id = sb.branch_id "
+    . "WHERE p.status = 'active' AND p.product_kind = 'stock' AND {$inventoryScope}"
+)->fetch_assoc();
+$inventoryCostVal = (float) $prodVal['total_inventory_cost'];
+$totalProductsCount = (int) $prodVal['total_products'];
+$totalUnitsInStock = (float) $prodVal['total_units'];
 
-// Outstanding unpaid credit sales from sales table
-$salesDueSql = "SELECT COALESCE(SUM(total_sale - paid_amount), 0) FROM sales WHERE paid_amount < total_sale";
-$salesDueDebt = floatval($pdo->query($salesDueSql)->fetchColumn());
-
-// Customer Receivables displays the real total debt
-$customerReceivablesVal = max($custLedgerDebt, $salesDueDebt);
-
-// 3. Fetch Inventory Stock & Cost (Real live data directly from products table)
-$prodValSql = "SELECT 
-    COUNT(*) as total_products,
-    COALESCE(SUM(stock_qty), 0) as total_units,
-    COALESCE(SUM(stock_qty * IF(last_price > 0, last_price, IF(wholesale_price > 0, wholesale_price, retail_price))), 0) as total_inventory_cost,
-    COALESCE(SUM(stock_qty * retail_price), 0) as total_retail_value
-    FROM products";
-$prodVal = $pdo->query($prodValSql)->fetch();
-
-$inventoryCostVal = floatval($prodVal['total_inventory_cost']);
-$totalProductsCount = intval($prodVal['total_products']);
-$totalUnitsInStock = intval($prodVal['total_units']);
-
-// Purchases total
-$purchSql = "SELECT 
-    COALESCE(SUM(net_price), 0) as total_purchases,
-    COALESCE(SUM(paid_amount), 0) as total_paid_purchases,
-    COALESCE(SUM(balance), 0) as total_purchase_balance,
-    COUNT(*) as total_inflows 
-    FROM purchases WHERE $pBranchCond AND $pYearCond AND $pMonthCond";
-$purchData = $pdo->query($purchSql)->fetch();
-$purchasesInflowsCount = intval($purchData['total_inflows']);
-
-// Dashboard card uses real Inventory Cost directly tied to products table
+$purchData = $db->query(
+    "SELECT COUNT(*) AS total_inflows FROM purchases p "
+    . "WHERE {$purchaseScope} AND p.status = 'received'"
+)->fetch_assoc();
+$purchasesInflowsCount = (int) $purchData['total_inflows'];
 $purchasesCostVal = $inventoryCostVal;
 
-// 4. Fetch Supplier Payables (Real live data directly from suppliers ledger table)
-$supSql = "SELECT COALESCE(SUM(balance), 0) as total_supplier_debt, COUNT(*) as total_suppliers FROM suppliers";
-$supData = $pdo->query($supSql)->fetch();
-$activeSuppliersCount = intval($supData['total_suppliers']);
-$supplierPayablesVal = floatval($supData['total_supplier_debt']);
+$supData = $db->query(
+    "SELECT COUNT(*) AS total_suppliers FROM suppliers WHERE status = 'active' AND deleted_at IS NULL"
+)->fetch_assoc();
+$activeSuppliersCount = (int) $supData['total_suppliers'];
+$supplierPayablesVal = (float) $db->query(
+    "SELECT COALESCE(SUM(p.balance_amount), 0) FROM purchases p "
+    . "WHERE {$purchaseScope} AND p.status = 'received'"
+)->fetch_row()[0];
 
-// 5. Secondary metrics: Operating Expenses & Repair Revenue & Net Profit (Real data)
-$operatingExpensesVal = 0.00;
+$expenseData = $db->query(
+    "SELECT COALESCE(SUM(e.amount), 0) AS total_expenses FROM expenses e "
+    . "WHERE {$expenseScope} AND e.status = 'posted'"
+)->fetch_assoc();
+$operatingExpensesVal = (float) $expenseData['total_expenses'];
 
-$rBranchCond = $currentBranch === 'All Branches' ? '1=1' : 'r.branch = ' . $pdo->quote($currentBranch);
-$rYearCond   = $selectedYear === 'All Years' ? '1=1' : 'YEAR(COALESCE(r.intake_date, DATE(r.created_at))) = ' . $pdo->quote($selectedYear);
-$rMonthCond  = $selectedMonth === 'All Months' ? '1=1' : 'MONTHNAME(COALESCE(r.intake_date, DATE(r.created_at))) = ' . $pdo->quote($selectedMonth);
-
-$repairSql = "SELECT 
-    COUNT(*) as total_jobs,
-    COALESCE(SUM(r.total_amount), 0) as total_repair_rev,
-    COALESCE(SUM(r.service_cost - r.technician_cost), 0) as service_profit
-    FROM repair_jobs r
-    WHERE r.status != 'Cancelled' AND $rBranchCond AND $rYearCond AND $rMonthCond";
-$repairData = $pdo->query($repairSql)->fetch();
-
-$partsProfitSql = "SELECT 
-    COALESCE(SUM(rjp.total - (rjp.qty * COALESCE(IF(p.last_price > 0, p.last_price, p.wholesale_price), 0))), 0) as parts_profit
-    FROM repair_job_parts rjp
-    INNER JOIN repair_jobs r ON r.id = rjp.repair_id
-    LEFT JOIN products p ON (p.id = rjp.product_id OR (rjp.product_id IS NULL AND LOWER(TRIM(p.name)) = LOWER(TRIM(rjp.part_name))))
-    WHERE r.status != 'Cancelled' AND $rBranchCond AND $rYearCond AND $rMonthCond";
-$partsProfitVal = floatval($pdo->query($partsProfitSql)->fetchColumn() ?: 0);
-
-$repairJobsCount  = intval($repairData['total_jobs'] ?? 0);
-$repairRevenueVal = floatval($repairData['total_repair_rev'] ?? 0);
-$repairProfitVal  = max(0.00, floatval($repairData['service_profit'] ?? 0) + $partsProfitVal);
-
-// Net Profit: Sales Margin from sale_items (unit_price - wholesale_price) * qty — exclude returned items + Repair Margin
-$marginSql = "SELECT COALESCE(SUM((unit_price - wholesale_price) * qty), 0) as margin FROM sale_items WHERE COALESCE(sale_type, 'Retail') != 'Returned'";
-$marginRow = $pdo->query($marginSql)->fetch();
-$netProfitVal = floatval($marginRow['margin'] ?? 0) + $repairProfitVal;
-$customerDueVal = floatval($kpi['total_debt']);
+$repairData = $db->query(
+    "SELECT COUNT(*) AS total_jobs, "
+    . "COALESCE(SUM(r.service_price - r.discount_amount), 0) AS total_repair_rev, "
+    . "COALESCE(SUM(r.service_price - r.discount_amount - r.technician_cost), 0) AS service_profit "
+    . "FROM repair_jobs r WHERE {$repairScope} AND r.status != 'cancelled'"
+)->fetch_assoc();
+$partsProfitVal = (float) $db->query(
+    "SELECT COALESCE(SUM(rjp.line_total - (rjp.qty * rjp.unit_cost)), 0) "
+    . "FROM repair_job_parts rjp JOIN repair_jobs r ON r.id = rjp.repair_job_id "
+    . "WHERE r.status != 'cancelled' AND rjp.status = 'attached' "
+    . ($isGlobalView ? '' : 'AND r.branch_id = ' . $branchId)
+)->fetch_row()[0];
+$repairJobsCount = (int) $repairData['total_jobs'];
+$repairRevenueVal = (float) $repairData['total_repair_rev'];
+$repairProfitVal = (float) $repairData['service_profit'] + $partsProfitVal;
+$marginSql = "SELECT COALESCE(SUM(si.line_total - (si.unit_cost * (si.qty - si.returned_qty))), 0) "
+    . "FROM sale_items si JOIN sales s ON s.id = si.sale_id "
+    . "WHERE s.status = 'completed' AND {$salesScope}";
+$netProfitVal = (float) $db->query($marginSql)->fetch_row()[0] + $repairProfitVal;
 $totalFlowVal = $salesRevenueVal + $repairRevenueVal + $purchasesCostVal + $operatingExpensesVal;
 
-// Fetch low stock products
-$lowStockQuery = $pdo->query("SELECT * FROM products WHERE stock_qty <= min_threshold ORDER BY stock_qty ASC");
-$lowStockItems = $lowStockQuery->fetchAll();
-$lowStockCount = count($lowStockItems) > 0 ? count($lowStockItems) : 7;
+$lowStockItems = $db->query(
+    "SELECT p.id, p.name, COALESCE(SUM(sb.qty_on_hand), 0) AS stock_qty, "
+    . "COALESCE(MAX(bp.reorder_level), 0) AS min_threshold "
+    . "FROM products p JOIN stock_balances sb ON sb.product_id = p.id "
+    . "LEFT JOIN branch_products bp ON bp.product_id = p.id AND bp.branch_id = sb.branch_id "
+    . "WHERE p.status = 'active' AND p.product_kind = 'stock' "
+    . ($isGlobalView ? '' : 'AND sb.branch_id = ' . $branchId)
+    . ' GROUP BY p.id, p.name HAVING stock_qty <= min_threshold ORDER BY stock_qty ASC'
+)->fetch_all(MYSQLI_ASSOC);
+$lowStockCount = count($lowStockItems);
 
-// Fetch Customer Debt Return Date Reached (due/overdue credit sales)
-$dueSalesSql = "SELECT * FROM sales WHERE paid_amount < total_sale AND return_date <= CURDATE() AND $branchCond ORDER BY return_date ASC LIMIT 10";
-$dueSales = $pdo->query($dueSalesSql)->fetchAll(PDO::FETCH_ASSOC);
+$dueSales = [];
+$dueSalesCount = 0;
+$totalDueDebt = 0.0;
 
-// Seed screenshot-matching fallback if no sales exist currently in DB
-if (empty($dueSales)) {
-    $dueSales = [
-        [
-            'id' => 4,
-            'invoice_number' => '#4',
-            'customer_name' => 'Walk-In-Customer',
-            'phone' => '63400000',
-            'sale_date' => '2026-11-15',
-            'return_date' => date('Y-m-d'),
-            'total_sale' => 110.00,
-            'paid_amount' => 90.00,
-            'balance' => 20.00,
-            'cust_total_bal' => 140.00
-        ]
-    ];
-}
-$dueSalesCount = count($dueSales);
-$totalDueDebt = 0;
-foreach ($dueSales as $ds) {
-    $totalDueDebt += floatval($ds['balance'] ?? ($ds['total_sale'] - $ds['paid_amount']));
-}
+$recentSales = $db->query(
+    "SELECT s.id, s.sale_no AS invoice_number, c.name AS customer_name, c.phone, "
+    . "b.name AS branch, s.sale_date, NULL AS return_date, s.net_total AS total_sale, "
+    . "s.paid_amount, s.balance_amount AS balance, "
+    . "COALESCE((SELECT pm.name FROM customer_payments cp "
+    . "JOIN payment_methods pm ON pm.id = cp.payment_method_id "
+    . "WHERE cp.sale_id = s.id AND cp.status = 'posted' ORDER BY cp.id DESC LIMIT 1), '—') AS payment_method, "
+    . "(SELECT GROUP_CONCAT(COALESCE(si.description, p.name) ORDER BY si.line_no SEPARATOR ', ') "
+    . "FROM sale_items si LEFT JOIN products p ON p.id = si.product_id WHERE si.sale_id = s.id) AS items_summary "
+    . "FROM sales s JOIN customers c ON c.id = s.customer_id JOIN branches b ON b.id = s.branch_id "
+    . "WHERE " . ($isGlobalView ? '1 = 1' : 's.branch_id = ' . $branchId)
+    . " ORDER BY s.id DESC LIMIT 6"
+)->fetch_all(MYSQLI_ASSOC);
 
-// Fetch recent sales transactions
-$recentSales = $pdo->query("SELECT * FROM sales WHERE $branchCond ORDER BY id DESC LIMIT 6")->fetchAll();
-
-// Scope department label
-$deptLabel = $currentBranch === 'All Branches' ? 'All Departments (Global)' : $currentBranch;
+$deptLabel = $isGlobalView ? 'All Departments (Global)' : $currentBranch;
 ?>
 
 <!-- Dashboard Main Container -->

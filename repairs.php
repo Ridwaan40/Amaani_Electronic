@@ -58,10 +58,17 @@ if (isset($_GET['delete_id'])) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_job_status'])) {
     $jobId = intval($_POST['job_id'] ?? 0);
     $newStatus = trim($_POST['new_status'] ?? '');
-    $allowed = ['Received', 'In Progress', 'Ready', 'Delivered', 'Cancelled'];
-    if ($jobId > 0 && in_array($newStatus, $allowed)) {
+    $statusMap = [
+        'Received' => 'received',
+        'In Progress' => 'in_progress',
+        'Ready' => 'ready_for_pickup',
+        'Delivered' => 'delivered',
+        'Cancelled' => 'cancelled',
+    ];
+    $statusLabels = array_flip($statusMap);
+    if ($jobId > 0 && isset($statusMap[$newStatus])) {
         $stmt = $pdo->prepare("UPDATE repair_jobs SET status = ? WHERE id = ?");
-        $stmt->execute([$newStatus, $jobId]);
+        $stmt->execute([$statusMap[$newStatus], $jobId]);
         safeRedirect("repairs.php?status_updated=1");
     }
 }
@@ -72,6 +79,13 @@ if (isset($_GET['status_updated'])) $successMsg = "Xaaladda dayactirka si guul l
 
 // Filtering inputs
 $filterStatus = trim($_GET['status'] ?? 'All Statuses');
+$statusMap = [
+    'Received' => 'received',
+    'In Progress' => 'in_progress',
+    'Ready' => 'ready_for_pickup',
+    'Delivered' => 'delivered',
+    'Cancelled' => 'cancelled',
+];
 $filterTech = intval($_GET['technician'] ?? 0);
 $filterStart = trim($_GET['start_date'] ?? '');
 $filterEnd = trim($_GET['end_date'] ?? '');
@@ -81,24 +95,24 @@ $searchTerm = trim($_GET['search'] ?? '');
 $whereClauses = ["1=1"];
 $params = [];
 
-if ($filterStatus !== 'All Statuses' && !empty($filterStatus)) {
-    $whereClauses[] = "status = ?";
-    $params[] = $filterStatus;
+if (isset($statusMap[$filterStatus])) {
+    $whereClauses[] = "j.status = ?";
+    $params[] = $statusMap[$filterStatus];
 }
 if ($filterTech > 0) {
-    $whereClauses[] = "technician_id = ?";
+    $whereClauses[] = "j.technician_id = ?";
     $params[] = $filterTech;
 }
 if (!empty($filterStart)) {
-    $whereClauses[] = "intake_date >= ?";
+    $whereClauses[] = "j.intake_date >= ?";
     $params[] = $filterStart;
 }
 if (!empty($filterEnd)) {
-    $whereClauses[] = "intake_date <= ?";
+    $whereClauses[] = "j.intake_date <= ?";
     $params[] = $filterEnd;
 }
 if (!empty($searchTerm)) {
-    $whereClauses[] = "(job_number LIKE ? OR customer_name LIKE ? OR customer_phone LIKE ? OR device_model LIKE ? OR reported_problem LIKE ?)";
+    $whereClauses[] = "(j.job_no LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR j.device_name LIKE ? OR j.reported_problem LIKE ?)";
     $like = "%$searchTerm%";
     $params[] = $like;
     $params[] = $like;
@@ -111,17 +125,45 @@ $whereSql = implode(' AND ', $whereClauses);
 
 // Stat card totals
 $totalJobs = $pdo->query("SELECT COUNT(*) FROM repair_jobs")->fetchColumn();
-$totalReceived = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'Received'")->fetchColumn();
-$totalInProgress = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'In Progress'")->fetchColumn();
-$totalReady = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'Ready'")->fetchColumn();
-$totalDelivered = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'Delivered'")->fetchColumn();
-$totalCustomerDues = $pdo->query("SELECT IFNULL(SUM(GREATEST(0, total_amount - paid_amount)), 0) FROM repair_jobs")->fetchColumn();
+$totalReceived = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'received'")->fetchColumn();
+$totalInProgress = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'in_progress'")->fetchColumn();
+$totalReady = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'ready_for_pickup'")->fetchColumn();
+$totalDelivered = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE status = 'delivered'")->fetchColumn();
+$totalCustomerDues = $pdo->query("
+    SELECT COALESCE(SUM(GREATEST(
+        0,
+        GREATEST(0, j.service_price - j.discount_amount + COALESCE(parts.parts_amount, 0))
+        - COALESCE(payments.paid_amount, 0)
+    )), 0)
+    FROM repair_jobs j
+    LEFT JOIN (
+        SELECT repair_job_id, SUM(line_total) AS parts_amount
+        FROM repair_job_parts
+        WHERE status = 'attached' AND charge_mode = 'billed'
+        GROUP BY repair_job_id
+    ) parts ON parts.repair_job_id = j.id
+    LEFT JOIN (
+        SELECT repair_job_id,
+            SUM(CASE
+                WHEN direction = 'in' THEN amount + discount_amount
+                WHEN direction = 'out' THEN -amount
+                ELSE 0
+            END) AS paid_amount
+        FROM customer_payments
+        WHERE repair_job_id IS NOT NULL AND status = 'posted'
+        GROUP BY repair_job_id
+    ) payments ON payments.repair_job_id = j.id
+    WHERE j.status <> 'cancelled'
+")->fetchColumn();
 
 // Fetch technicians for filter
-$allTechnicians = $pdo->query("SELECT id, name FROM technicians ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+$allTechnicians = $pdo->query("SELECT id, full_name AS name FROM technicians ORDER BY full_name ASC")->fetchAll(PDO::FETCH_ASSOC);
 
 // Count for pagination
-$countStmt = $pdo->prepare("SELECT COUNT(*) FROM repair_jobs WHERE $whereSql");
+$countStmt = $pdo->prepare(
+    "SELECT COUNT(*) FROM repair_jobs j "
+    . "LEFT JOIN customers c ON c.id = j.customer_id WHERE $whereSql"
+);
 $countStmt->execute($params);
 $totalRows = $countStmt->fetchColumn();
 
@@ -132,9 +174,32 @@ $offset = ($page - 1) * $perPage;
 
 // Fetch jobs with spare parts count
 $query = "
-    SELECT j.*, 
-    (SELECT COUNT(*) FROM repair_job_parts p WHERE p.repair_id = j.id) AS parts_count
+    SELECT j.*, j.job_no AS job_number, c.name AS customer_name, c.phone AS customer_phone,
+    j.device_name AS device_model, t.full_name AS technician_name,
+    j.service_description AS service_name,
+    GREATEST(0, j.service_price - j.discount_amount + COALESCE(parts.parts_amount, 0)) AS total_amount,
+    COALESCE(payments.paid_amount, 0) AS paid_amount,
+    COALESCE(parts.parts_count, 0) AS parts_count
     FROM repair_jobs j
+    LEFT JOIN customers c ON c.id = j.customer_id
+    LEFT JOIN technicians t ON t.id = j.technician_id
+    LEFT JOIN (
+        SELECT repair_job_id, SUM(line_total) AS parts_amount, COUNT(*) AS parts_count
+        FROM repair_job_parts
+        WHERE status = 'attached' AND charge_mode = 'billed'
+        GROUP BY repair_job_id
+    ) parts ON parts.repair_job_id = j.id
+    LEFT JOIN (
+        SELECT repair_job_id,
+            SUM(CASE
+                WHEN direction = 'in' THEN amount + discount_amount
+                WHEN direction = 'out' THEN -amount
+                ELSE 0
+            END) AS paid_amount
+        FROM customer_payments
+        WHERE repair_job_id IS NOT NULL AND status = 'posted'
+        GROUP BY repair_job_id
+    ) payments ON payments.repair_job_id = j.id
     WHERE $whereSql
     ORDER BY j.id DESC
     LIMIT $perPage OFFSET $offset
@@ -331,7 +396,7 @@ $repairJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
                         <?php foreach ($repairJobs as $idx => $job): ?>
                             <?php 
                             $balanceDue = max(0, floatval($job['total_amount']) - floatval($job['paid_amount']));
-                            $status = $job['status'];
+                            $status = $statusLabels[$job['status']] ?? $job['status'];
                             ?>
                             <tr class="hover:bg-slate-50/70 transition-colors">
                                 <td class="py-3.5 px-3 text-center font-bold text-slate-400">

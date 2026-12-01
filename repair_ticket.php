@@ -8,7 +8,29 @@ if ($jobId <= 0) {
     exit;
 }
 
-$stmt = $pdo->prepare("SELECT * FROM repair_jobs WHERE id = ?");
+$stmt = $pdo->prepare(
+    "SELECT r.*, r.job_no AS job_number, c.name AS customer_name, c.phone AS customer_phone, "
+    . "b.name AS branch, r.device_name AS device_model, t.full_name AS technician_name, "
+    . "r.service_description AS service_name, r.service_price AS service_cost, "
+    . "r.discount_amount AS discount, "
+    . "COALESCE(parts.parts_total, 0) AS parts_cost, "
+    . "GREATEST(0, r.service_price - r.discount_amount + COALESCE(parts.parts_total, 0)) AS total_amount, "
+    . "COALESCE(payments.paid_amount, 0) AS paid_amount "
+    . "FROM repair_jobs r "
+    . "JOIN customers c ON c.id = r.customer_id "
+    . "JOIN branches b ON b.id = r.branch_id "
+    . "LEFT JOIN technicians t ON t.id = r.technician_id "
+    . "LEFT JOIN ("
+    . "SELECT repair_job_id, SUM(line_total) AS parts_total FROM repair_job_parts "
+    . "WHERE status = 'attached' AND charge_mode = 'billed' GROUP BY repair_job_id"
+    . ") parts ON parts.repair_job_id = r.id "
+    . "LEFT JOIN ("
+    . "SELECT repair_job_id, SUM(CASE WHEN direction = 'in' THEN amount + discount_amount "
+    . "WHEN direction = 'out' THEN -amount ELSE 0 END) AS paid_amount "
+    . "FROM customer_payments WHERE status = 'posted' AND repair_job_id IS NOT NULL GROUP BY repair_job_id"
+    . ") payments ON payments.repair_job_id = r.id "
+    . "WHERE r.id = ?"
+);
 $stmt->execute([$jobId]);
 $job = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -18,7 +40,11 @@ if (!$job) {
 }
 
 // Fetch spare parts
-$pStmt = $pdo->prepare("SELECT * FROM repair_job_parts WHERE repair_id = ?");
+$pStmt = $pdo->prepare(
+    "SELECT rjp.*, p.name AS part_name, rjp.unit_price AS price, rjp.line_total AS total "
+    . "FROM repair_job_parts rjp JOIN products p ON p.id = rjp.product_id "
+    . "WHERE rjp.repair_job_id = ? AND rjp.status = 'attached' ORDER BY rjp.id"
+);
 $pStmt->execute([$jobId]);
 $parts = $pStmt->fetchAll(PDO::FETCH_ASSOC);
 

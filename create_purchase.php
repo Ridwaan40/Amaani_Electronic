@@ -1,163 +1,121 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+declare(strict_types=1);
 
-$successMsg = '';
+require_once __DIR__ . '/backend/bootstrap.php';
+require_once __DIR__ . '/backend/PurchaseService.php';
+
+ErpSecurity::startSession();
+$currentUser = ErpAuth::requireUser();
+$db = erp_db();
+$branchId = (int) $currentUser['branch_id'];
+ErpAuth::requirePermission($db, 'purchases.view', $branchId);
+
+$successMsg = (string) ($_SESSION['purchase_success'] ?? '');
+unset($_SESSION['purchase_success']);
 $errorMsg = '';
 
-// Handle Quick Add Supplier
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'quick_add_supplier') {
-    $sName = trim($_POST['supplier_name'] ?? '');
-    $sPhone = trim($_POST['phone'] ?? '');
-    $sAddress = trim($_POST['address'] ?? 'BOORAMA');
-    $sBalance = floatval($_POST['opening_balance'] ?? 0);
-    if (!empty($sName)) {
-        try {
-            $stmtSup = $pdo->prepare("INSERT INTO suppliers (name, phone, address, balance, created_user, joined_at) VALUES (?, ?, ?, ?, 'Admin', CURDATE())");
-            $stmtSup->execute([$sName, $sPhone, $sAddress, $sBalance]);
-            $successMsg = "Supplier '$sName' registered successfully!";
-        } catch (Exception $e) {
-            $errorMsg = "Error adding supplier: " . $e->getMessage();
-        }
-    }
-}
-
-// Handle Create Purchase Form Submission
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'save_purchase') {
-    $supplier = trim($_POST['supplier'] ?? 'INVENTORY STORE');
-    $phone = trim($_POST['phone'] ?? '');
-    $warehouse = trim($_POST['warehouse'] ?? 'Boorama Branch');
-    $dueDate = $_POST['due_date'] ?? date('Y-m-d');
-    $subtotal = floatval($_POST['subtotal'] ?? 0);
-    $discount = floatval($_POST['discount'] ?? 0);
-    $netPrice = floatval($_POST['net_price'] ?? 0);
-    $additionals = floatval($_POST['additional_cost'] ?? 0);
-    $paidAmount = floatval($_POST['paid_amount'] ?? 0);
-    $balance = floatval($_POST['balance'] ?? ($netPrice - $paidAmount));
-    $paymentMethod = trim($_POST['payment_method'] ?? 'ZAAD');
-    $type = ($paidAmount >= $netPrice && $netPrice > 0) ? 'Cash' : (($paidAmount > 0) ? 'Cash & Credit' : 'Credit');
-    $itemsJson = $_POST['items_json'] ?? '[]';
-    $items = json_decode($itemsJson, true);
-
-    if (empty($supplier)) {
-        $supplier = 'INVENTORY STORE';
-    }
-
-    $purchaseNo = '#' . rand(1180, 9999);
-
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
-        $pdo->beginTransaction();
-
-        $stmt = $pdo->prepare("INSERT INTO purchases (purchase_no, supplier_name, phone, warehouse, purchase_date, due_date, type, subtotal, discount, net_price, additionals, paid_amount, balance, payment_method, created_user) VALUES (?, ?, ?, ?, CURDATE(), ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Ridwaan')");
-        $stmt->execute([$purchaseNo, $supplier, $phone, $warehouse, $dueDate, $type, $subtotal, $discount, $netPrice, $additionals, $paidAmount, $balance, $paymentMethod]);
-        $purchaseId = $pdo->lastInsertId();
-
-        if (!empty($items) && is_array($items)) {
-            $stmtItem = $pdo->prepare("INSERT INTO purchase_items (purchase_id, product_name, category, qty, unit, last_price, add_cost, wholesale_price, retail_price, total_cost, remaining_qty, supplier, created_user, purchased_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Ridwaan', NOW())");
-            
-            // Check if product exists in products table, if so increase stock; if not, create it
-            $stmtCheckProd = $pdo->prepare("SELECT id, stock_qty, retail_price FROM products WHERE name = ? LIMIT 1");
-            $stmtUpdateProd = $pdo->prepare("UPDATE products SET stock_qty = stock_qty + ?, last_price = ?, wholesale_price = ?, category = ?, subcategory = ?, type = ? WHERE id = ?");
-            // retail_price = last_price so new products appear in Sales immediately (user sets final price in Inventory later)
-            $stmtInsertProd = $pdo->prepare("INSERT INTO products (code, name, category, subcategory, type, unit, stock_qty, last_price, wholesale_price, retail_price, supplier, created_user, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Ridwaan', CURDATE())");
-
-            foreach ($items as $it) {
-                $pName = trim($it['name'] ?? '');
-                if (!$pName) continue;
-                $pCat = $it['category'] ?? 'Mobile';
-                $pSubcat = trim($it['subcategory'] ?? 'General');
-                $pQty = intval($it['qty'] ?? 1);
-                $pUnit = $it['unit'] ?? 'Pcs';
-                $pCost = floatval($it['cost'] ?? $it['last_price'] ?? 0);
-                $pTotal = floatval($it['total'] ?? ($pQty * $pCost));
-
-                // Check existing product to preserve its already defined selling price
-                $stmtCheckProd->execute([$pName]);
-                $existing = $stmtCheckProd->fetch();
-                $existingRetail = $existing ? floatval($existing['retail_price']) : 0.00;
-
-                // Save item in purchase_items
-                $stmtItem->execute([$purchaseId, $pName, $pCat, $pQty, $pUnit, $pCost, $additionals, $pCost, $existingRetail, $pTotal, $pQty, $supplier]);
-
-                // Update product stock and last cost without altering selling price
-                if ($existing) {
-                    $stmtUpdateProd->execute([$pQty, $pCost, $pCost, $pCat, $pSubcat, $pSubcat, $existing['id']]);
-                } else {
-                    $cleanSlug = preg_replace('/[^A-Za-z0-9]/', '', substr($pName, 0, 8));
-                    $code = ($cleanSlug ? strtoupper($cleanSlug) : 'ITEM') . '-' . rand(100, 999);
-                    // retail_price = pCost so the product is immediately visible in Sales (user adjusts in Inventory later)
-                    $stmtInsertProd->execute([$code, $pName, $pCat, $pSubcat, $pSubcat, $pUnit, $pQty, $pCost, $pCost, $pCost, $supplier]);
-                }
-            }
-            // If purchase has an unpaid balance (debt), update supplier balance in suppliers ledger
-            if ($balance > 0 && !empty($supplier)) {
-                $stmtUpdSup = $pdo->prepare("UPDATE suppliers SET balance = balance + ? WHERE name = ? LIMIT 1");
-                $stmtUpdSup->execute([$balance, $supplier]);
-            }
+        ErpSecurity::verifyCsrfToken($_POST['csrf_token'] ?? null);
+        $action = (string) ($_POST['action'] ?? '');
+        if ($action === 'quick_add_supplier') {
+            ErpAuth::requirePermission($db, 'suppliers.create', $branchId);
+            $supplier = PurchaseService::quickAddSupplier($db, (int) $currentUser['id'], $branchId, $_POST);
+            $_SESSION['purchase_success'] = 'Supplier "' . $supplier['supplier_name'] . '" registered successfully.';
+        } elseif ($action === 'save_purchase') {
+            ErpAuth::requirePermission($db, 'purchases.create', $branchId);
+            $purchase = PurchaseService::create($db, (int) $currentUser['id'], $branchId, $_POST);
+            $_SESSION['purchase_success'] = 'Purchase ' . $purchase['purchase_no'] . ' created successfully.';
+        } else {
+            throw new InvalidArgumentException('This purchase action is not supported.');
         }
 
-        $pdo->commit();
-        $successMsg = "Purchase $purchaseNo created successfully!";
-    } catch (Exception $e) {
-        $pdo->rollBack();
-        $errorMsg = "Error creating purchase: " . $e->getMessage();
+        header('Location: create_purchase.php');
+        exit;
+    } catch (InvalidArgumentException $exception) {
+        $errorMsg = $exception->getMessage();
+    } catch (Throwable $exception) {
+        error_log('Purchase page request failed: ' . $exception->getMessage());
+        $errorMsg = 'The purchase operation could not be completed. No changes were saved.';
     }
 }
 
-// 1. Fetch Registered Suppliers
+$csrfToken = ErpSecurity::csrfToken();
+$canCreateSupplier = ErpAuth::hasPermission($db, (int) $currentUser['id'], $branchId, 'suppliers.create');
 $suppliersList = [];
-try {
-    $suppliersList = $pdo->query("SELECT id, name, phone, balance, address FROM suppliers ORDER BY name ASC")->fetchAll();
-} catch (Exception $e) {}
-
-// 2. Fetch Dynamic Weighted Average Cost from purchase_items (like inventory.php)
-$avgCosts = [];
-try {
-    $avgStmt = $pdo->query("SELECT LOWER(TRIM(product_name)) as p_key, SUM(total_cost) / SUM(qty) as avg_cost, COUNT(*) as batch_count FROM purchase_items GROUP BY LOWER(TRIM(product_name))");
-    while ($r = $avgStmt->fetch()) {
-        $avgCosts[$r['p_key']] = [
-            'avg_cost' => floatval($r['avg_cost']),
-            'batch_count' => intval($r['batch_count'])
-        ];
-    }
-} catch (Exception $e) {}
-
-// 2. Fetch Active Categories & Subcategories
+$warehousesList = [];
 $categoriesList = [];
 $subCategoriesList = [];
+$unitsList = [];
+$paymentMethodsList = [];
+$existingProducts = [];
+
 try {
-    $categoriesList = $pdo->query("SELECT name FROM categories WHERE status = 'Active' ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
-    $subCategoriesList = $pdo->query("SELECT category_name, name FROM sub_categories WHERE status = 'Active' ORDER BY name ASC")->fetchAll();
-    $subCatCats = $pdo->query("SELECT DISTINCT category_name FROM sub_categories WHERE status = 'Active'")->fetchAll(PDO::FETCH_COLUMN);
-    $categoriesList = array_values(array_unique(array_merge($categoriesList, $subCatCats)));
-    sort($categoriesList);
-} catch (Exception $e) {}
-if (empty($categoriesList)) {
-    $categoriesList = ['PHONE PARTS', 'BATTERY', 'CHARGER', 'CABLE', 'DISPLAY', 'EARPHONE', 'POWER BANK', 'PHONE COVER', 'GLASS', 'Mobile', 'Laptop', 'Accessories'];
+    $supplierQuery = $db->query(
+        "SELECT id, name, phone, current_balance AS balance, address FROM suppliers "
+        . "WHERE status = 'active' AND deleted_at IS NULL ORDER BY name, id"
+    );
+    $suppliersList = $supplierQuery->fetch_all(MYSQLI_ASSOC);
+
+    $warehouseQuery = $db->prepare(
+        "SELECT id, name FROM warehouses WHERE branch_id = ? AND status = 'active' "
+        . 'ORDER BY is_default DESC, name'
+    );
+    $warehouseQuery->bind_param('i', $branchId);
+    $warehouseQuery->execute();
+    $warehousesList = $warehouseQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+    $warehouseQuery->close();
+
+    $categoriesList = $db->query(
+        "SELECT id, name FROM categories WHERE status = 'active' ORDER BY sort_order, name"
+    )->fetch_all(MYSQLI_ASSOC);
+    $subCategoriesList = $db->query(
+        "SELECT parent.name AS category_name, child.name FROM categories child "
+        . "JOIN categories parent ON parent.id = child.parent_id "
+        . "WHERE child.status = 'active' AND parent.status = 'active' ORDER BY child.name"
+    )->fetch_all(MYSQLI_ASSOC);
+    $unitsList = $db->query(
+        "SELECT code, name FROM units WHERE status = 'active' ORDER BY name"
+    )->fetch_all(MYSQLI_ASSOC);
+
+    $paymentQuery = $db->prepare(
+        "SELECT DISTINCT pm.code, pm.name, pm.requires_reference FROM payment_methods pm "
+        . "JOIN financial_accounts fa ON fa.payment_method_id = pm.id "
+        . "WHERE pm.status = 'active' AND pm.code IN ('cash', 'zaad', 'edahab', 'bank') "
+        . "AND fa.status = 'active' "
+        . 'AND (fa.branch_id = ? OR fa.branch_id IS NULL) ORDER BY pm.sort_order, pm.id'
+    );
+    $paymentQuery->bind_param('i', $branchId);
+    $paymentQuery->execute();
+    $paymentMethodsList = $paymentQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+    $paymentQuery->close();
+
+    $productQuery = $db->prepare(
+        "SELECT p.id, p.name, c.name AS category, u.code AS unit, p.retail_price, "
+        . 'COALESCE(NULLIF(sb.avg_cost, 0), p.last_cost, 0) AS avg_cost, '
+        . 'COALESCE(sb.qty_on_hand, 0) AS stock_qty, COALESCE(pb.batch_count, 0) AS batch_count '
+        . 'FROM products p JOIN categories c ON c.id = p.category_id '
+        . 'JOIN units u ON u.id = p.unit_id '
+        . 'JOIN branch_products bp ON bp.product_id = p.id AND bp.branch_id = ? AND bp.is_active = 1 '
+        . 'LEFT JOIN (SELECT branch_id, product_id, SUM(qty_on_hand) AS qty_on_hand, '
+        . 'CASE WHEN SUM(qty_on_hand) > 0 THEN SUM(qty_on_hand * avg_cost) / SUM(qty_on_hand) ELSE 0 END AS avg_cost '
+        . 'FROM stock_balances GROUP BY branch_id, product_id) sb ON sb.product_id = p.id AND sb.branch_id = ? '
+        . 'LEFT JOIN (SELECT pi.product_id, COUNT(*) AS batch_count FROM purchase_items pi '
+        . "JOIN purchases pu ON pu.id = pi.purchase_id AND pu.branch_id = ? AND pu.status = 'received' "
+        . 'GROUP BY pi.product_id) pb ON pb.product_id = p.id '
+        . "WHERE p.status = 'active' AND p.product_kind = 'stock' ORDER BY p.name"
+    );
+    $productQuery->bind_param('iii', $branchId, $branchId, $branchId);
+    $productQuery->execute();
+    $existingProducts = $productQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+    $productQuery->close();
+} catch (Throwable $exception) {
+    error_log('Purchase page data load failed: ' . $exception->getMessage());
+    $errorMsg = $errorMsg !== '' ? $errorMsg : 'Purchasing data could not be loaded. Please reload or contact an administrator.';
 }
 
-// 3. Fetch Existing Products for Autocomplete
-$existingProductsRaw = $pdo->query("SELECT id, name, category, subcategory, type, stock_qty, unit, last_price, retail_price FROM products ORDER BY name ASC")->fetchAll();
-$existingProducts = [];
-foreach ($existingProductsRaw as $ep) {
-    $pKey = strtolower(trim($ep['name']));
-    $computedAvgCost = isset($avgCosts[$pKey]) && $avgCosts[$pKey]['avg_cost'] > 0
-        ? $avgCosts[$pKey]['avg_cost']
-        : floatval($ep['last_price'] ?? 0);
-    $batchCount = isset($avgCosts[$pKey]) ? $avgCosts[$pKey]['batch_count'] : 0;
-    
-    $existingProducts[] = [
-        'id' => $ep['id'],
-        'name' => $ep['name'],
-        'category' => $ep['category'] ?: 'Mobile',
-        'subcategory' => $ep['subcategory'] ?: ($ep['type'] ?: 'General'),
-        'stock_qty' => floatval($ep['stock_qty'] ?? 0),
-        'unit' => $ep['unit'] ?: 'Pcs',
-        'avg_cost' => $computedAvgCost,
-        'batch_count' => $batchCount,
-        'retail_price' => floatval($ep['retail_price'] ?? 0)
-    ];
-}
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 ?>
 
 <main class="space-y-4 animate-fade-in">
@@ -201,16 +159,18 @@ foreach ($existingProductsRaw as $ep) {
                 <div class="flex items-center gap-1.5">
                     <div class="relative flex-1">
                         <i data-lucide="truck" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5"></i>
-                        <input type="text" id="top-supplier" list="suppliers-datalist" oninput="handleSupplierChange(this.value)" onchange="handleSupplierChange(this.value)" value="<?= htmlspecialchars($suppliersList[0]['name'] ?? 'INVENTORY STORE') ?>" placeholder="Search or select Supplier..." class="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-900 outline-none focus:border-red-600">
+                        <input type="text" id="top-supplier" list="suppliers-datalist" oninput="handleSupplierChange(this.value)" onchange="handleSupplierChange(this.value)" value="<?= htmlspecialchars($suppliersList[0]['name'] ?? '', ENT_QUOTES, 'UTF-8') ?>" placeholder="Search or select Supplier..." class="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-900 outline-none focus:border-red-600">
                         <datalist id="suppliers-datalist">
                             <?php foreach ($suppliersList as $sup): ?>
-                                <option value="<?= htmlspecialchars($sup['name']) ?>">Phone: <?= htmlspecialchars($sup['phone']) ?> • Debt: $<?= number_format($sup['balance'], 2) ?></option>
+                                <option value="<?= htmlspecialchars($sup['name'], ENT_QUOTES, 'UTF-8') ?>">Phone: <?= htmlspecialchars((string) ($sup['phone'] ?? ''), ENT_QUOTES, 'UTF-8') ?> • Debt: $<?= number_format((float) $sup['balance'], 2) ?></option>
                             <?php endforeach; ?>
                         </datalist>
                     </div>
+                    <?php if ($canCreateSupplier): ?>
                     <button type="button" onclick="openQuickSupplierModal()" class="w-8 h-8 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-xs transition-colors cursor-pointer" title="Add New Supplier">
                         <i data-lucide="plus" class="w-4 h-4"></i>
                     </button>
+                    <?php endif; ?>
                 </div>
                 <!-- Supplier Info Strip -->
                 <div class="mt-1 flex items-center justify-between text-[11px] text-slate-500 font-medium">
@@ -231,9 +191,9 @@ foreach ($existingProductsRaw as $ep) {
             <div>
                 <label class="block text-xs font-bold text-slate-700 mb-1">Select Warehouse</label>
                 <select id="top-warehouse" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none focus:border-red-600 bg-white cursor-pointer">
-                    <option value="Boorama Branch">Boorama Branch</option>
-                    <option value="Hargeisa Main Store">Hargeisa Main Store</option>
-                    <option value="Burao Store">Burao Store</option>
+                    <?php foreach ($warehousesList as $warehouse): ?>
+                        <option value="<?= (int) $warehouse['id'] ?>"><?= htmlspecialchars($warehouse['name'], ENT_QUOTES, 'UTF-8') ?></option>
+                    <?php endforeach; ?>
                 </select>
             </div>
         </div>
@@ -247,7 +207,7 @@ foreach ($existingProductsRaw as $ep) {
                     <input type="text" id="search-product-input" oninput="handleSearchInput(this.value)" onchange="handleProductSelect(this.value)" onkeydown="handleSearchKeyDown(event)" placeholder="Search product name or select from list..." list="products-datalist" class="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs font-medium outline-none focus:border-red-600">
                     <datalist id="products-datalist">
                         <?php foreach ($existingProducts as $ep): ?>
-                            <option value="<?= htmlspecialchars($ep['name']) ?>">Avg Cost: $<?= number_format($ep['avg_cost'], 2) ?> • Stock: <?= $ep['stock_qty'] ?> <?= htmlspecialchars($ep['unit']) ?></option>
+                            <option value="<?= htmlspecialchars($ep['name'], ENT_QUOTES, 'UTF-8') ?>">Avg Cost: $<?= number_format((float) $ep['avg_cost'], 2) ?> • Stock: <?= htmlspecialchars((string) $ep['stock_qty'], ENT_QUOTES, 'UTF-8') ?> <?= htmlspecialchars($ep['unit'], ENT_QUOTES, 'UTF-8') ?></option>
                         <?php endforeach; ?>
                     </datalist>
                 </div>
@@ -287,7 +247,9 @@ foreach ($existingProductsRaw as $ep) {
         <!-- Totals & Payment Details -->
         <form method="POST" id="main-purchase-form" onsubmit="prepareAndSubmitPurchase(event)" class="space-y-4 pt-2">
             <input type="hidden" name="action" value="save_purchase">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
             <input type="hidden" name="supplier" id="f-supplier">
+            <input type="hidden" name="supplier_id" id="f-supplier-id">
             <input type="hidden" name="phone" id="f-phone">
             <input type="hidden" name="due_date" id="f-due-date">
             <input type="hidden" name="warehouse" id="f-warehouse">
@@ -325,14 +287,16 @@ foreach ($existingProductsRaw as $ep) {
                 </div>
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1">Payment Method</label>
-                    <select name="payment_method" id="p-payment-method" class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none focus:border-red-600 cursor-pointer bg-white">
-                        <option value="ZAAD">ZAAD (Telesom)</option>
-                        <option value="e-Dahab">e-Dahab (Somtel)</option>
-                        <option value="Cash On Hand">Cash On Hand</option>
-                        <option value="EVC Plus">EVC Plus</option>
-                        <option value="Bank Transfer">Bank Transfer</option>
-                        <option value="Supplier Credit">Supplier Credit</option>
+                    <select name="payment_method" id="p-payment-method" onchange="syncPaymentReference()" class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none focus:border-red-600 cursor-pointer bg-white">
+                        <?php foreach ($paymentMethodsList as $method): ?>
+                            <option value="<?= htmlspecialchars($method['code'], ENT_QUOTES, 'UTF-8') ?>" data-requires-reference="<?= (int) $method['requires_reference'] ?>"><?= htmlspecialchars($method['name'], ENT_QUOTES, 'UTF-8') ?></option>
+                        <?php endforeach; ?>
+                        <option value="supplier_credit">Supplier Credit</option>
                     </select>
+                    <div id="payment-reference-container" class="hidden mt-2">
+                        <label for="p-payment-reference" class="block text-xs font-bold text-slate-700 mb-1">Transaction Reference</label>
+                        <input type="text" name="reference_no" id="p-payment-reference" maxlength="60" class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-medium outline-none focus:border-red-600">
+                    </div>
                 </div>
             </div>
 
@@ -388,7 +352,7 @@ foreach ($existingProductsRaw as $ep) {
                     <label class="block font-bold text-slate-700 mb-1">Category</label>
                     <select id="m-category" onchange="filterModalSubCategories(this.value)" class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-700 outline-none bg-white cursor-pointer">
                         <?php foreach ($categoriesList as $cat): ?>
-                            <option value="<?= htmlspecialchars($cat) ?>"><?= htmlspecialchars($cat) ?></option>
+                            <option value="<?= htmlspecialchars($cat['name'], ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($cat['name'], ENT_QUOTES, 'UTF-8') ?></option>
                         <?php endforeach; ?>
                     </select>
                 </div>
@@ -409,13 +373,9 @@ foreach ($existingProductsRaw as $ep) {
                 <div>
                     <label class="block font-bold text-slate-700 mb-1">Unit *</label>
                     <select id="m-unit" class="w-full px-2.5 py-2 rounded-xl border border-slate-200 font-bold text-slate-700 outline-none bg-white cursor-pointer">
-                        <option value="Pcs">Pcs</option>
-                        <option value="Box">Box</option>
-                        <option value="Set">Set</option>
-                        <option value="Meter">Meter</option>
-                        <option value="Roll">Roll</option>
-                        <option value="Pack">Pack</option>
-                        <option value="Carton">Carton</option>
+                        <?php foreach ($unitsList as $unit): ?>
+                            <option value="<?= htmlspecialchars($unit['code'], ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($unit['name'], ENT_QUOTES, 'UTF-8') ?></option>
+                        <?php endforeach; ?>
                     </select>
                 </div>
                 <div>
@@ -469,6 +429,7 @@ foreach ($existingProductsRaw as $ep) {
         </div>
         <form method="POST" class="p-5 space-y-3.5 text-xs">
             <input type="hidden" name="action" value="quick_add_supplier">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
             <div>
                 <label class="block font-bold text-slate-700 mb-1">Supplier / Vendor Name *</label>
                 <input type="text" name="supplier_name" required placeholder="Enter supplier name or business" class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-900 outline-none focus:border-emerald-600">
@@ -502,23 +463,36 @@ foreach ($existingProductsRaw as $ep) {
 let purchaseItems = [];
 
 // Autocomplete match data
-const existingProductsMap = <?= json_encode($existingProducts) ?>;
-const allSubCategories = <?= json_encode($subCategoriesList) ?>;
-const suppliersListMap = <?= json_encode($suppliersList) ?>;
+const existingProductsMap = <?= json_encode($existingProducts, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+const allSubCategories = <?= json_encode($subCategoriesList, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+const suppliersListMap = <?= json_encode($suppliersList, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
 
 function handleSupplierChange(val) {
-    if (!val) return;
     const clean = val.trim().toLowerCase();
     const found = suppliersListMap.find(s => s.name && s.name.trim().toLowerCase() === clean);
+    const supplierId = document.getElementById('f-supplier-id');
     if (found) {
         document.getElementById('top-sup-phone').textContent = found.phone || '-';
         document.getElementById('top-sup-balance').textContent = '$' + Number(found.balance || 0).toFixed(2);
+        supplierId.value = found.id;
         const fPhone = document.getElementById('f-phone');
         if (fPhone) fPhone.value = found.phone || '';
     } else {
         document.getElementById('top-sup-phone').textContent = '-';
         document.getElementById('top-sup-balance').textContent = '$0.00';
+        supplierId.value = '';
+        document.getElementById('f-phone').value = '';
     }
+}
+
+function syncPaymentReference() {
+    const select = document.getElementById('p-payment-method');
+    const option = select.options[select.selectedIndex];
+    const reference = document.getElementById('p-payment-reference');
+    const required = Number(document.getElementById('p-paid-amount').value || 0) > 0
+        && option.dataset.requiresReference === '1';
+    document.getElementById('payment-reference-container').classList.toggle('hidden', !required);
+    reference.required = required;
 }
 
 function openQuickSupplierModal() {
@@ -534,6 +508,7 @@ document.addEventListener('DOMContentLoaded', function() {
     if (sInput && sInput.value) {
         handleSupplierChange(sInput.value);
     }
+    syncPaymentReference();
 });
 
 function filterModalSubCategories(catName, preselected = '') {
@@ -696,9 +671,11 @@ function submitModalProduct(e) {
 
     purchaseItems.push({
         id: Date.now(),
+        product_id: found ? Number(found.id) : 0,
         name: name,
         category: document.getElementById('m-category').value,
         subcategory: document.getElementById('m-subcategory').value || 'General',
+        notes: document.getElementById('m-notes').value.trim(),
         qty: qty,
         unit: document.getElementById('m-unit').value,
         cost: cost,
@@ -766,6 +743,7 @@ function recalcTotals() {
     const paid = parseFloat(document.getElementById('p-paid-amount').value) || 0;
     const balance = Math.max(0, netPrice - paid);
     document.getElementById('p-balance').value = balance.toFixed(2);
+    syncPaymentReference();
 }
 
 function prepareAndSubmitPurchase(e) {
@@ -775,14 +753,25 @@ function prepareAndSubmitPurchase(e) {
         return false;
     }
 
-    const supName = document.getElementById('top-supplier').value.trim() || 'INVENTORY STORE';
+    const supName = document.getElementById('top-supplier').value.trim();
+    const matchedSup = suppliersListMap.find(s => s.name && s.name.trim().toLowerCase() === supName.toLowerCase());
+    if (!matchedSup) {
+        e.preventDefault();
+        alert('Select a registered supplier before saving the purchase.');
+        return false;
+    }
+    if (!document.getElementById('top-warehouse').value) {
+        e.preventDefault();
+        alert('Select an active warehouse before saving the purchase.');
+        return false;
+    }
     document.getElementById('f-supplier').value = supName;
+    document.getElementById('f-supplier-id').value = matchedSup.id;
     document.getElementById('f-due-date').value = document.getElementById('top-due-date').value;
     document.getElementById('f-warehouse').value = document.getElementById('top-warehouse').value;
     document.getElementById('f-items-json').value = JSON.stringify(purchaseItems);
     
     // Set supplier phone if matched
-    const matchedSup = suppliersListMap.find(s => s.name && s.name.trim().toLowerCase() === supName.toLowerCase());
     if (matchedSup && matchedSup.phone) {
         document.getElementById('f-phone').value = matchedSup.phone;
     }

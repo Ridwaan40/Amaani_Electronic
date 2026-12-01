@@ -28,21 +28,86 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_technician'])) {
     $techId = intval($_POST['technician_id'] ?? 0);
     $name = trim($_POST['name'] ?? '');
     $phone = trim($_POST['phone'] ?? '');
-    $specialty = trim($_POST['specialty'] ?? 'General Technician');
-    $balance = floatval($_POST['balance'] ?? 0);
-    $status = trim($_POST['status'] ?? 'Active');
+    $balanceInput = trim((string) ($_POST['balance'] ?? '0'));
+    $statusMap = ['Active' => 'active', 'Inactive' => 'inactive'];
+    $submittedStatus = trim($_POST['status'] ?? 'Active');
+    $branchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+    $actorId = (int) ($_SESSION['user']['id'] ?? 0);
 
-    if (empty($name)) {
+    if ($name === '') {
         $errorMsg = "Fadlan geli magaca farsamayaqaanka (Technician Name is required).";
+    } elseif (!is_numeric($balanceInput) || !is_finite((float) $balanceInput) || (float) $balanceInput < 0) {
+        $errorMsg = "Fadlan geli balance sax ah oo aan ka yarayn eber (Enter a valid non-negative balance).";
+    } elseif (!isset($statusMap[$submittedStatus])) {
+        $errorMsg = "Xaaladda farsamayaqaanka sax ma aha (Invalid technician status).";
+    } elseif ($techId <= 0 && $branchId <= 0) {
+        $errorMsg = "Laanta isticmaalaha lama aqoonsan (Unable to identify the technician's branch).";
     } else {
-        if ($techId > 0) {
-            $stmt = $pdo->prepare("UPDATE technicians SET name = ?, phone = ?, specialty = ?, status = ? WHERE id = ?");
-            $stmt->execute([$name, $phone, $specialty, $status, $techId]);
-            safeRedirect("technicians.php?updated=1");
-        } else {
-            $stmt = $pdo->prepare("INSERT INTO technicians (name, phone, specialty, balance, status) VALUES (?, ?, ?, ?, ?)");
-            $stmt->execute([$name, $phone, $specialty, $balance, $status]);
-            safeRedirect("technicians.php?created=1");
+        $balanceCents = (int) round((float) $balanceInput * 100);
+        $balance = $balanceCents / 100;
+        $status = $statusMap[$submittedStatus];
+        $actorId = $actorId > 0 ? $actorId : null;
+
+        try {
+            $pdo->beginTransaction();
+
+            if ($techId > 0) {
+                $lookup = $pdo->prepare("SELECT branch_id, current_balance FROM technicians WHERE id = ? FOR UPDATE");
+                $lookup->execute([$techId]);
+                $existingTech = $lookup->fetch(PDO::FETCH_ASSOC);
+
+                if (!$existingTech) {
+                    $pdo->rollBack();
+                    $errorMsg = "Farsamayaqaanka lama helin (Technician not found).";
+                } else {
+                    $oldBalanceCents = (int) round((float) $existingTech['current_balance'] * 100);
+                    $balanceDeltaCents = $balanceCents - $oldBalanceCents;
+                    $update = $pdo->prepare(
+                        "UPDATE technicians SET full_name = ?, phone = ?, current_balance = ?, status = ?, updated_by = ? WHERE id = ?"
+                    );
+                    $update->execute([$name, $phone !== '' ? $phone : null, $balance, $status, $actorId, $techId]);
+                    $ledgerTechId = $techId;
+                    $ledgerBranchId = (int) $existingTech['branch_id'];
+                    $successRedirect = "technicians.php?updated=1";
+                }
+            } else {
+                $insert = $pdo->prepare(
+                    "INSERT INTO technicians (user_id, branch_id, full_name, phone, current_balance, status, created_by, updated_by) "
+                    . "VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)"
+                );
+                $insert->execute([$branchId, $name, $phone !== '' ? $phone : null, $balance, $status, $actorId, $actorId]);
+                $ledgerTechId = (int) $pdo->lastInsertId();
+                $ledgerBranchId = $branchId;
+                $balanceDeltaCents = $balanceCents;
+                $successRedirect = "technicians.php?created=1";
+            }
+
+            if (isset($successRedirect)) {
+                if ($balanceDeltaCents !== 0) {
+                    $ledger = $pdo->prepare(
+                        "INSERT INTO technician_ledger "
+                        . "(technician_id, branch_id, entry_type, amount, balance_after, entry_date, notes, created_by) "
+                        . "VALUES (?, ?, 'adjustment', ?, ?, CURRENT_DATE(), ?, ?)"
+                    );
+                    $ledger->execute([
+                        $ledgerTechId,
+                        $ledgerBranchId,
+                        $balanceDeltaCents / 100,
+                        $balance,
+                        $techId > 0 ? 'Technician profile balance adjustment' : 'Technician opening balance',
+                        $actorId,
+                    ]);
+                }
+
+                $pdo->commit();
+                safeRedirect($successRedirect);
+            }
+        } catch (PDOException $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Technician save failed: ' . $exception->getMessage());
+            $errorMsg = "Farsamayaqaanka lama kaydin karin (Unable to save technician).";
         }
     }
 }
@@ -65,13 +130,13 @@ if (isset($_GET['deleted'])) $successMsg = "Farsamayaqaanka waa la tirtiray (Tec
 if (isset($_GET['settled'])) $successMsg = "Lacag-bixinta farsamayaqaanka si guul leh ayaa loo diiwaangeliyay (Payout recorded successfully).";
 
 // Summary Stats
-$totalTechs = $pdo->query("SELECT COUNT(*) FROM technicians WHERE status = 'Active'")->fetchColumn();
-$totalBalances = $pdo->query("SELECT IFNULL(SUM(balance), 0) FROM technicians")->fetchColumn();
+$totalTechs = $pdo->query("SELECT COUNT(*) FROM technicians WHERE status = 'active'")->fetchColumn();
+$totalBalances = $pdo->query("SELECT COALESCE(SUM(current_balance), 0) FROM technicians")->fetchColumn();
 $totalRepairsHandled = $pdo->query("SELECT COUNT(*) FROM repair_jobs WHERE technician_id IS NOT NULL AND technician_id > 0")->fetchColumn();
 
 // Fetch Technicians with assigned job counts
 $query = "
-    SELECT t.*, 
+    SELECT t.*, t.full_name AS name, t.current_balance AS balance,
     (SELECT COUNT(*) FROM repair_jobs j WHERE j.technician_id = t.id) AS assigned_jobs
     FROM technicians t
     ORDER BY t.id ASC
@@ -211,7 +276,7 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                                         <div>
                                             <span class="font-bold text-slate-800 block"><?= htmlspecialchars($t['name']) ?></span>
                                             <span class="inline-block text-[9px] font-semibold text-slate-400 bg-slate-100 px-1.5 py-0.2 rounded-md">
-                                                User Account #<?= $t['id'] ?> &bull; <?= htmlspecialchars($t['specialty']) ?>
+                                                User Account #<?= !empty($t['user_id']) ? (int) $t['user_id'] : 'N/A' ?>
                                             </span>
                                         </div>
                                     </div>
@@ -233,7 +298,7 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                                     </span>
                                 </td>
                                 <td class="py-3 px-4 text-center">
-                                    <?php if ($t['status'] === 'Active'): ?>
+                                    <?php if ($t['status'] === 'active'): ?>
                                         <span class="inline-block px-2 py-0.5 rounded-full bg-emerald-600 text-white font-extrabold text-[10px] shadow-2xs">
                                             Active
                                         </span>

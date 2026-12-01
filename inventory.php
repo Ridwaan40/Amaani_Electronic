@@ -39,24 +39,84 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 
 // Search, filter & pagination
 $search = trim($_GET['q'] ?? '');
+$typeFilter = strtolower(trim(is_string($_GET['type'] ?? null) ? $_GET['type'] : ''));
+if ($typeFilter !== 'used') {
+    $typeFilter = '';
+}
 $limit  = intval($_GET['limit'] ?? 10);
 if ($limit <= 0) $limit = 10;
 $page   = max(1, intval($_GET['page'] ?? 1));
 
-$whereSql = "WHERE 1=1";
-if (!empty($search)) {
-    $qQuoted = $pdo->quote("%$search%");
-    $whereSql .= " AND (name LIKE $qQuoted OR code LIKE $qQuoted OR category LIKE $qQuoted OR supplier LIKE $qQuoted)";
+$isSuperAdmin = !empty($_SESSION['user']['is_super_admin']);
+$inventoryBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+$allBranchesSelected = $isSuperAdmin && $currentBranch === 'All Branches';
+if ($isSuperAdmin && !$allBranchesSelected) {
+    $branchQuery = $pdo->prepare("SELECT id FROM branches WHERE name = ? AND status = 'active' LIMIT 1");
+    $branchQuery->execute([$currentBranch]);
+    $inventoryBranchId = (int) $branchQuery->fetchColumn();
 }
 
-$filteredCount = intval($pdo->query("SELECT COUNT(*) FROM products $whereSql")->fetchColumn());
+$branchScopeSql = '';
+$stockScopeSql = '';
+$scopeParams = [];
+if ($allBranchesSelected) {
+    $stockScopeSql = '';
+} elseif ($inventoryBranchId > 0) {
+    $branchScopeSql = ' AND bp.branch_id = ?';
+    $stockScopeSql = ' WHERE branch_id = ?';
+    $scopeParams[] = $inventoryBranchId;
+    $scopeParams[] = $inventoryBranchId;
+} else {
+    $errorMsg = 'No active branch is assigned or selected for inventory access.';
+    $branchScopeSql = ' AND 1 = 0';
+    $stockScopeSql = ' WHERE branch_id = 0';
+}
+
+$fromSql = 'FROM products p '
+    . 'LEFT JOIN categories c ON c.id = p.category_id '
+    . 'LEFT JOIN units u ON u.id = p.unit_id '
+    . 'LEFT JOIN suppliers sup ON sup.id = p.default_supplier_id '
+    . 'LEFT JOIN users creator ON creator.id = p.created_by '
+    . 'LEFT JOIN (SELECT product_id, SUM(qty_on_hand) AS stock_qty FROM stock_balances'
+    . $stockScopeSql
+    . ' GROUP BY product_id) sb ON sb.product_id = p.id';
+$whereSql = "WHERE p.product_kind = 'stock' AND p.status <> 'archived' "
+    . 'AND EXISTS (SELECT 1 FROM branch_products bp WHERE bp.product_id = p.id AND bp.is_active = 1'
+    . $branchScopeSql
+    . ')';
+$queryParams = $scopeParams;
+if ($typeFilter === 'used') {
+    $whereSql .= ' AND LOWER(p.item_condition) = ?';
+    $queryParams[] = 'used';
+}
+$baseWhereSql = $whereSql;
+$baseParams = $queryParams;
+if (!empty($search)) {
+    $whereSql .= ' AND (p.name LIKE ? OR p.sku LIKE ? OR c.name LIKE ? OR sup.name LIKE ? OR p.description LIKE ?)';
+    $searchPattern = '%' . $search . '%';
+    array_push($queryParams, $searchPattern, $searchPattern, $searchPattern, $searchPattern, $searchPattern);
+}
+
+$filteredQuery = $pdo->prepare('SELECT COUNT(*) ' . $fromSql . ' ' . $whereSql);
+$filteredQuery->execute($queryParams);
+$filteredCount = (int) $filteredQuery->fetchColumn();
 $totalPages    = max(1, (int) ceil($filteredCount / $limit));
 if ($page > $totalPages) $page = $totalPages;
 $offset = ($page - 1) * $limit;
 
-$sql      = "SELECT * FROM products $whereSql ORDER BY id DESC LIMIT $limit OFFSET $offset";
-$products = $pdo->query($sql)->fetchAll();
-$totalCount = intval($pdo->query("SELECT COUNT(*) FROM products")->fetchColumn());
+$sql = 'SELECT p.*, p.sku AS code, COALESCE(c.name, \'\') AS category, '
+    . "COALESCE(NULLIF(u.code, ''), u.name, 'Pcs') AS unit, "
+    . 'COALESCE(sb.stock_qty, 0) AS stock_qty, p.item_condition AS type, p.last_cost AS last_price, '
+    . 'p.description AS notes, COALESCE(sup.name, \'\') AS supplier, '
+    . 'COALESCE(creator.full_name, \'\') AS created_user '
+    . $fromSql . ' ' . $whereSql . ' ORDER BY p.id DESC LIMIT ' . $limit . ' OFFSET ' . $offset;
+$productsQuery = $pdo->prepare($sql);
+$productsQuery->execute($queryParams);
+$products = $productsQuery->fetchAll(PDO::FETCH_ASSOC);
+
+$totalQuery = $pdo->prepare('SELECT COUNT(*) ' . $fromSql . ' ' . $baseWhereSql);
+$totalQuery->execute($baseParams);
+$totalCount = (int) $totalQuery->fetchColumn();
 
 // Fetch active Categories and Sub Categories for Edit Modal dropdown
 $categoriesList = $pdo->query("SELECT name FROM categories WHERE status = 'Active' ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
@@ -82,8 +142,8 @@ try {
     <!-- Header (Matching Image 3) -->
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
         <div>
-            <h1 class="text-lg font-black text-slate-900 tracking-tight">Inventory List</h1>
-            <p class="text-xs text-slate-500 font-medium">Manage your Inventory</p>
+            <h1 class="text-lg font-black text-slate-900 tracking-tight"><?= $typeFilter === 'used' ? 'Used Products' : 'Inventory List' ?></h1>
+            <p class="text-xs text-slate-500 font-medium"><?= $typeFilter === 'used' ? 'Used products in this branch.' : 'Manage your Inventory' ?></p>
         </div>
         <a href="add_inventory.php" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer">
             <i data-lucide="plus" class="w-4 h-4"></i>
@@ -116,7 +176,11 @@ try {
     <div class="bg-white rounded-2xl border border-slate-200/80 p-3 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-3">
         <!-- Search & Filter -->
         <form method="GET" class="flex items-center gap-2 w-full sm:w-auto">
+            <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch, ENT_QUOTES, 'UTF-8') ?>">
             <input type="hidden" name="limit" value="<?= $limit ?>">
+            <?php if ($typeFilter !== ''): ?>
+                <input type="hidden" name="type" value="<?= htmlspecialchars($typeFilter, ENT_QUOTES, 'UTF-8') ?>">
+            <?php endif; ?>
             <div class="w-8 h-8 rounded-xl bg-emerald-500 text-white flex items-center justify-center shrink-0 shadow-xs">
                 <i data-lucide="filter" class="w-4 h-4"></i>
             </div>
@@ -125,14 +189,18 @@ try {
                 <input type="text" name="q" value="<?= htmlspecialchars($search) ?>" placeholder="Quick search inventory..." class="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium focus:border-red-600 outline-none">
             </div>
             <?php if (!empty($search)): ?>
-                <a href="inventory.php" class="text-xs font-bold text-slate-400 hover:text-slate-600">Clear</a>
+                <a href="inventory.php?branch=<?= urlencode($currentBranch) ?><?= $typeFilter !== '' ? '&amp;type=' . urlencode($typeFilter) : '' ?>" class="text-xs font-bold text-slate-400 hover:text-slate-600">Clear</a>
             <?php endif; ?>
         </form>
 
         <!-- Show entries selector -->
         <form method="GET" class="flex items-center gap-2 text-xs text-slate-600 self-end sm:self-auto">
+            <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch, ENT_QUOTES, 'UTF-8') ?>">
             <?php if (!empty($search)): ?>
                 <input type="hidden" name="q" value="<?= htmlspecialchars($search) ?>">
+            <?php endif; ?>
+            <?php if ($typeFilter !== ''): ?>
+                <input type="hidden" name="type" value="<?= htmlspecialchars($typeFilter, ENT_QUOTES, 'UTF-8') ?>">
             <?php endif; ?>
             <span class="font-bold flex items-center gap-1">
                 <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5 text-blue-500"></i> Show
@@ -156,7 +224,7 @@ try {
                         <th class="py-3 px-3">#</th>
                         <th class="py-3 px-3">Product ⇅</th>
                         <th class="py-3 px-3">Sku Code ⇅</th>
-                        <th class="py-3 px-3">Sub Category ⇅</th>
+                        <th class="py-3 px-3">Type / Sub Category ⇅</th>
                         <th class="py-3 px-3 text-center">Status ⇅</th>
                         <th class="py-3 px-3 text-center">Quantity ⇅</th>
                         <th class="py-3 px-3 text-right">Avg Cost ⇅</th>
@@ -176,14 +244,22 @@ try {
                     </tr>
                     <?php else: ?>
                     <?php foreach ($products as $idx => $p): 
-                        $qty = floatval($p['stock_qty']);
+                        $qty = (float) ($p['stock_qty'] ?? 0);
                         // Status rule specified by user: haddi alaabta quantity 0 > active oo green haddi kale empty oo red ah
                         $isActive = $qty > 0;
                         $serialCode = !empty($p['code']) ? $p['code'] : 'SKU-' . $p['id'];
                         $createdDate = !empty($p['created_at']) ? $p['created_at'] : '2026-09-19';
                         $createdUser = !empty($p['created_user']) ? $p['created_user'] : 'Admin';
                         $unit = !empty($p['unit']) ? $p['unit'] : 'Pcs';
-                        $subCategoryVal = !empty($p['subcategory']) ? $p['subcategory'] : (!empty($p['type']) ? $p['type'] : 'General');
+                        $description = trim((string) ($p['description'] ?? ''));
+                        $subCategoryVal = 'General';
+                        if (preg_match('/(?:^|\R)Subcategory:\s*([^\r\n]+)/', $description, $subcategoryMatch)) {
+                            $subCategoryVal = trim($subcategoryMatch[1]);
+                        } elseif (!empty($p['type']) && !in_array(strtolower((string) $p['type']), ['new', 'used'], true)) {
+                            $subCategoryVal = $p['type'];
+                        }
+                        $conditionLabel = ucfirst(str_replace('_', ' ', (string) ($p['type'] ?? 'new')));
+                        $notes = preg_replace('/^Subcategory:\s*[^\r\n]*(?:\r?\n)?/', '', $description);
                         
                         // Weighted average cost from purchase batches, fallback to recorded price
                         $prodKey = strtolower(trim($p['name']));
@@ -212,7 +288,7 @@ try {
                             'barcode' => $p['barcode'] ?? '20000' . $p['id'] . '001',
                             'created' => $createdDate,
                             'createdUser' => $createdUser,
-                            'notes' => $p['notes'] ?? ''
+                            'notes' => trim((string) $notes)
                         ]));
                     ?>
                     <tr class="hover:bg-slate-50 transition-colors">
@@ -230,7 +306,14 @@ try {
                         </td>
 
                         <!-- 4. Sub Category -->
-                        <td class="py-2.5 px-3 text-slate-700 font-bold"><?= htmlspecialchars($subCategoryVal) ?></td>
+                        <td class="py-2.5 px-3 text-slate-700">
+                            <div class="flex flex-col items-start gap-1">
+                                <span class="font-bold"><?= htmlspecialchars($subCategoryVal) ?></span>
+                                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase <?= strtolower((string) $p['type']) === 'used' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600' ?>">
+                                    <?= htmlspecialchars($conditionLabel) ?>
+                                </span>
+                            </div>
+                        </td>
 
                         <!-- 5. Status (Active Green / Empty Red) -->
                         <td class="py-2.5 px-3 text-center">
@@ -303,13 +386,23 @@ try {
                 $startItem = $filteredCount > 0 ? $offset + 1 : 0;
                 $endItem   = min($offset + $limit, $filteredCount);
                 ?>
-                Showing <span class="font-bold text-slate-700"><?= $startItem ?></span> to <span class="font-bold text-slate-700"><?= $endItem ?></span> of <span class="font-bold text-slate-700"><?= $filteredCount ?></span> entries<?= !empty($search) ? " (filtered from $totalCount total)" : '' ?>
+                Showing <span class="font-bold text-slate-700">                <?= $startItem ?></span> to <span class="font-bold text-slate-700"><?= $endItem ?></span> of <span class="font-bold text-slate-700"><?= $filteredCount ?></span> entries<?= !empty($search) ? " (filtered from $totalCount total)" : '' ?>
             </div>
 
             <?php if ($totalPages > 1): ?>
             <div class="inline-flex items-center gap-1 flex-wrap">
                 <?php
-                $baseQuery = 'limit=' . $limit . (!empty($search) ? '&q=' . urlencode($search) : '');
+                $queryArguments = [
+                    'branch' => $currentBranch,
+                    'limit' => $limit,
+                ];
+                if ($typeFilter !== '') {
+                    $queryArguments['type'] = $typeFilter;
+                }
+                if (!empty($search)) {
+                    $queryArguments['q'] = $search;
+                }
+                $baseQuery = http_build_query($queryArguments);
                 $winStart  = max(1, $page - 2);
                 $winEnd    = min($totalPages, $winStart + 4);
                 $winStart  = max(1, $winEnd - 4);

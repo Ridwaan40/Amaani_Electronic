@@ -1,4 +1,12 @@
 <?php
+require_once __DIR__ . '/backend/bootstrap.php';
+require_once __DIR__ . '/backend/PurchaseService.php';
+
+ErpSecurity::startSession();
+$currentUser = ErpAuth::requireUser();
+$db = erp_db();
+$branchId = (int) $currentUser['branch_id'];
+
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
 
@@ -9,18 +17,31 @@ $errorMsg = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'save_supplier') {
     $name = trim($_POST['supplier_name'] ?? '');
     $phone = trim($_POST['phone'] ?? '');
-    $balance = floatval($_POST['balance'] ?? 0);
+    $openingBalance = $_POST['balance'] ?? '0.00';
     $address = trim($_POST['address'] ?? '');
 
     if (empty($name)) {
         $errorMsg = "Supplier Name is required.";
     } else {
         try {
-            $stmt = $pdo->prepare("INSERT INTO suppliers (name, phone, address, balance, created_user, joined_at) VALUES (?, ?, ?, ?, 'Admin', CURDATE())");
-            $stmt->execute([$name, $phone, $address ?: 'BOORAMA', $balance]);
-            $successMsg = "Supplier '$name' registered successfully!";
-        } catch (Exception $e) {
-            $errorMsg = "Error saving supplier: " . $e->getMessage();
+            ErpAuth::requirePermission($db, 'suppliers.create', $branchId);
+            $supplier = PurchaseService::quickAddSupplier(
+                $db,
+                (int) $currentUser['id'],
+                $branchId,
+                [
+                    'supplier_name' => $name,
+                    'phone' => $phone,
+                    'address' => $address !== '' ? $address : 'BOORAMA',
+                    'opening_balance' => $openingBalance,
+                ]
+            );
+            $successMsg = "Supplier '" . $supplier['supplier_name'] . "' registered successfully!";
+        } catch (InvalidArgumentException $e) {
+            $errorMsg = $e->getMessage();
+        } catch (Throwable $e) {
+            error_log('Supplier registration failed: ' . $e->getMessage());
+            $errorMsg = 'Unable to save supplier. No changes were made.';
         }
     }
 }

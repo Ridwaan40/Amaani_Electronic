@@ -40,19 +40,22 @@ if ($limit <= 0) $limit = 10;
 $page = max(1, intval($_GET['p'] ?? 1));
 $offset = ($page - 1) * $limit;
 
-$where = "WHERE 1=1";
+$where = "WHERE s.deleted_at IS NULL";
 if ($nameQ) {
-    $where .= " AND name LIKE " . $pdo->quote("%$nameQ%");
+    $where .= " AND s.name LIKE " . $pdo->quote("%$nameQ%");
 }
 if ($phoneQ) {
-    $where .= " AND phone LIKE " . $pdo->quote("%$phoneQ%");
+    $where .= " AND s.phone LIKE " . $pdo->quote("%$phoneQ%");
 }
 if ($addressQ) {
-    $where .= " AND address LIKE " . $pdo->quote("%$addressQ%");
+    $where .= " AND s.address LIKE " . $pdo->quote("%$addressQ%");
 }
 
-$totalRecords = $pdo->query("SELECT COUNT(*) FROM suppliers $where")->fetchColumn();
-$sql = "SELECT * FROM suppliers $where ORDER BY id ASC LIMIT $limit OFFSET $offset";
+$totalRecords = $pdo->query("SELECT COUNT(*) FROM suppliers s $where")->fetchColumn();
+$sql = "SELECT s.*, s.current_balance AS balance, "
+    . "COALESCE(u.full_name, 'N/A') AS created_user, DATE(s.created_at) AS joined_at "
+    . "FROM suppliers s LEFT JOIN users u ON u.id = s.created_by $where "
+    . "ORDER BY s.id ASC LIMIT $limit OFFSET $offset";
 $suppliers = $pdo->query($sql)->fetchAll();
 $totalPages = ceil($totalRecords / $limit);
 ?>

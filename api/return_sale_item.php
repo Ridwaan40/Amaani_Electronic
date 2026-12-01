@@ -1,78 +1,68 @@
 <?php
-header('Content-Type: application/json');
+declare(strict_types=1);
+
+require_once __DIR__ . '/../backend/bootstrap.php';
 require_once __DIR__ . '/../config/db.php';
-$pdo = getDB();
+require_once __DIR__ . '/../backend/SalesReturnService.php';
 
-$data = json_decode(file_get_contents('php://input'), true);
-$id   = intval($data['id']  ?? 0);
-$qty  = intval($data['qty'] ?? 1);
-
-if (!$id) {
-    echo json_encode(['success' => false, 'error' => 'Invalid ID']);
-    exit;
+if (empty($_SESSION['user']['id'])) {
+    ErpSecurity::jsonResponse(['success' => false, 'error' => 'Sign in before returning a sale item.'], 401);
 }
 
 try {
-    $stmt = $pdo->prepare("SELECT * FROM sale_items WHERE id = ?");
-    $stmt->execute([$id]);
-    $item = $stmt->fetch(PDO::FETCH_ASSOC);
-
-    if (!$item) {
-        echo json_encode(['success' => false, 'error' => 'Sale item not found']);
-        exit;
+    try {
+        ErpSecurity::assertSameOrigin();
+        $input = json_decode((string) file_get_contents('php://input'), true);
+        if (!is_array($input)) {
+            throw new InvalidArgumentException('Invalid sales-return request.');
+        }
+        ErpSecurity::verifyCsrfToken($input['csrf_token'] ?? null);
+    } catch (RuntimeException $exception) {
+        ErpSecurity::jsonResponse(['success' => false, 'error' => $exception->getMessage()], 403);
     }
 
-    $productName  = $item['product_name'];
-    $productId    = intval($item['product_id'] ?? 0);
-    $returnQty    = $qty > 0 ? $qty : intval($item['qty']);
-    $itemTotal    = floatval($item['total_price'] ?? ($item['sold_price'] * $returnQty));
-    $txId         = $item['transaction_id'] ?? '';
-    $saleId       = intval($item['sale_id'] ?? 0);
-
-    $pdo->beginTransaction();
-
-    // 1. Add stock back to inventory using product_id
-    if ($productId > 0) {
-        $upd = $pdo->prepare("UPDATE products SET stock_qty = stock_qty + ? WHERE id = ? LIMIT 1");
-        $upd->execute([$returnQty, $productId]);
-    } else {
-        $upd = $pdo->prepare("UPDATE products SET stock_qty = stock_qty + ? WHERE LOWER(name) = LOWER(?) LIMIT 1");
-        $upd->execute([$returnQty, $productName]);
+    $saleItemId = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT);
+    if ($saleItemId === false || $saleItemId <= 0) {
+        throw new InvalidArgumentException('Choose a valid sale item.');
     }
 
-    // 2. Mark sale_item as returned
-    $mark = $pdo->prepare("UPDATE sale_items SET sale_type = 'Returned' WHERE id = ?");
-    $mark->execute([$id]);
-
-    // 3. Reduce sales table total_sale & paid_amount so dashboard revenue is correct
-    //    Find the sales row by sale_id or transaction_id
-    $salesRow = null;
-    if ($saleId > 0) {
-        $sf = $pdo->prepare("SELECT id, total_sale, paid_amount FROM sales WHERE id = ? LIMIT 1");
-        $sf->execute([$saleId]);
-        $salesRow = $sf->fetch(PDO::FETCH_ASSOC);
-    }
-    if (!$salesRow && $txId !== '') {
-        $cleanTx = str_replace('#', '', $txId);
-        $sf2 = $pdo->prepare("SELECT id, total_sale, paid_amount FROM sales WHERE invoice_number = ? OR invoice_number = ? LIMIT 1");
-        $sf2->execute([$txId, $cleanTx]);
-        $salesRow = $sf2->fetch(PDO::FETCH_ASSOC);
-    }
-    if ($salesRow) {
-        $newTotal   = max(0, floatval($salesRow['total_sale']) - $itemTotal);
-        $newPaid    = max(0, min(floatval($salesRow['paid_amount']), $newTotal));
-        $pdo->prepare("UPDATE sales SET total_sale = ?, paid_amount = ? WHERE id = ? LIMIT 1")
-            ->execute([$newTotal, $newPaid, $salesRow['id']]);
+    $userId = (int) $_SESSION['user']['id'];
+    $db = getDB();
+    $branchQuery = $db->prepare(
+        'SELECT s.branch_id FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE si.id = ? LIMIT 1'
+    );
+    $branchQuery->execute([$saleItemId]);
+    $branchId = (int) $branchQuery->fetchColumn();
+    if ($branchId <= 0) {
+        ErpSecurity::jsonResponse(['success' => false, 'error' => 'The sale item was not found.'], 404);
     }
 
-    $pdo->commit();
+    $authDb = erp_db();
+    if (
+        !ErpAuth::canAccessBranch($authDb, $userId, $branchId)
+        || !ErpAuth::hasPermission($authDb, $userId, $branchId, 'sales_returns.create')
+        || !ErpAuth::hasPermission($authDb, $userId, $branchId, 'sales_returns.approve')
+    ) {
+        ErpSecurity::jsonResponse(
+            ['success' => false, 'error' => 'You need branch access and sales-return create/approve permissions.'],
+            403
+        );
+    }
 
-    echo json_encode([
-        'success' => true,
-        'product' => $productName,
-        'qty_returned' => $returnQty
-    ]);
-} catch (PDOException $e) {
-    if ($pdo->inTransaction()) $pdo->rollBack();
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    $result = SalesReturnService::create(
+        $db,
+        $userId,
+        $branchId,
+        (int) $saleItemId,
+        $input['qty'] ?? null
+    );
+    ErpSecurity::jsonResponse(['success' => true] + $result);
+} catch (InvalidArgumentException $exception) {
+    ErpSecurity::jsonResponse(['success' => false, 'error' => $exception->getMessage()], 422);
+} catch (Throwable $exception) {
+    error_log('Sales return failed: ' . $exception->getMessage());
+    ErpSecurity::jsonResponse(
+        ['success' => false, 'error' => 'The sales return could not be posted. No stock or financial changes were kept.'],
+        500
+    );
 }

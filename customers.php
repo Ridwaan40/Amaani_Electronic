@@ -31,7 +31,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_customer'])) {
     $description = trim($_POST['description'] ?? '');
 
     if ($editId > 0 && !empty($name)) {
-        $upd = $pdo->prepare("UPDATE customers SET name = ?, phone = ?, address = ?, balance = ?, description = ? WHERE id = ?");
+        $upd = $pdo->prepare("UPDATE customers SET name = ?, phone = ?, address = ?, current_balance = ?, description = ? WHERE id = ?");
         $upd->execute([$name, $phone, $address, $balance, $description, $editId]);
         safeRedirect("customers.php?updated=1");
     }
@@ -80,9 +80,9 @@ if (!empty($filterAddress)) {
     $params[] = "%{$filterAddress}%";
 }
 if ($filterStatus === 'Has Balance/Debt' || $filterStatus === 'debt') {
-    $whereClauses[] = "balance > 0";
+    $whereClauses[] = "current_balance > 0";
 } elseif ($filterStatus === 'Zero Balance' || $filterStatus === 'zero') {
-    $whereClauses[] = "balance <= 0";
+    $whereClauses[] = "current_balance <= 0";
 }
 if (!empty($search)) {
     $whereClauses[] = "(name LIKE ? OR phone LIKE ? OR code LIKE ? OR address LIKE ?)";
@@ -101,7 +101,7 @@ $totalRecords = $countStmt->fetchColumn();
 $totalPages = ceil($totalRecords / $perPage);
 
 // Fetch page
-$sql = "SELECT * FROM customers WHERE {$whereSql} ORDER BY id DESC LIMIT {$perPage} OFFSET {$offset}";
+$sql = "SELECT customers.*, customers.current_balance AS balance FROM customers WHERE {$whereSql} ORDER BY id DESC LIMIT {$perPage} OFFSET {$offset}";
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);

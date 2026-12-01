@@ -146,15 +146,21 @@ require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
 
 // Fetch real suppliers list
-$suppliers = $pdo->query("SELECT id, name, phone, balance FROM suppliers ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+$suppliers = $pdo->query(
+    "SELECT id, name, phone, current_balance AS balance FROM suppliers ORDER BY name ASC"
+)->fetchAll(PDO::FETCH_ASSOC);
 
-// Calculate real Available Cash from DB
-$salesPaid    = floatval($pdo->query("SELECT COALESCE(SUM(paid_amount), 0) FROM sales")->fetchColumn());
-$creditPaid   = floatval($pdo->query("SELECT COALESCE(SUM(amount), 0) FROM payments")->fetchColumn());
-$repairPaid   = floatval($pdo->query("SELECT COALESCE(SUM(paid_amount), 0) FROM repair_jobs WHERE status != 'Cancelled'")->fetchColumn());
-$purchasePaid = floatval($pdo->query("SELECT COALESCE(SUM(paid_amount), 0) FROM purchases")->fetchColumn());
-$liabDebit    = floatval($pdo->query("SELECT COALESCE(SUM(paid_amount), 0) FROM liabilities WHERE transaction_type = 'Debit'")->fetchColumn());
-$availableCash = max(0.00, ($salesPaid + $creditPaid + $repairPaid) - ($purchasePaid + $liabDebit));
+// Use the posted balances of active cash and mobile-wallet accounts.
+$cashBalanceSql = "SELECT COALESCE(SUM(current_balance), 0) FROM financial_accounts "
+    . "WHERE status = 'active' AND account_type IN ('cash', 'mobile_wallet')";
+$cashBalanceParams = [];
+if ($currentBranch !== 'All Branches') {
+    $cashBalanceSql .= " AND (branch_id = (SELECT id FROM branches WHERE name = ? LIMIT 1) OR branch_id IS NULL)";
+    $cashBalanceParams[] = $currentBranch;
+}
+$cashBalanceStmt = $pdo->prepare($cashBalanceSql);
+$cashBalanceStmt->execute($cashBalanceParams);
+$availableCash = (float) $cashBalanceStmt->fetchColumn();
 ?>
 
 <main class="flex-1 min-w-0 space-y-5">

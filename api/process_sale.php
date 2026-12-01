@@ -1,140 +1,70 @@
 <?php
-header('Content-Type: application/json');
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
+declare(strict_types=1);
+
+require_once __DIR__ . '/../backend/bootstrap.php';
 require_once __DIR__ . '/../config/db.php';
-$pdo = getDB();
+require_once __DIR__ . '/../backend/PosSaleService.php';
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
 
 try {
-    $input = json_decode(file_get_contents('php://input'), true);
-    if (!$input) {
+    if (empty($_SESSION['user']['id'])) {
+        ErpSecurity::jsonResponse(['success' => false, 'error' => 'Sign in before creating a sale.'], 401);
+    }
+
+    $input = json_decode((string) file_get_contents('php://input'), true);
+    if (!is_array($input)) {
         $input = $_POST;
     }
+    if (!is_array($input)) {
+        throw new InvalidArgumentException('Invalid sale request.');
+    }
+    ErpSecurity::assertSameOrigin();
+    ErpSecurity::verifyCsrfToken($input['csrf_token'] ?? null);
 
-    $cashier = !empty($_SESSION['user']['name']) ? $_SESSION['user']['name'] : 'Ridwaan';
-    $customerName = !empty($input['customer_name']) ? trim($input['customer_name']) : 'Walk-In Customer';
-    $phone = !empty($input['phone']) ? trim($input['phone']) : '+252 63 4001923';
-    $branch = !empty($input['branch']) ? trim($input['branch']) : 'Boorama Branch';
-    
-    // Editable Sale Date requested by user
-    $saleDate = !empty($input['sale_date']) ? trim($input['sale_date']) : date('Y-m-d');
-    $saleTime = strtotime($saleDate);
-    $returnDate = !empty($input['return_date']) ? trim($input['return_date']) : date('Y-m-d', strtotime('+14 days', $saleTime));
-    $year = date('Y', $saleTime);
-    $month = date('F', $saleTime);
-
-    $subtotal = floatval($input['subtotal'] ?? 0);
-    $discount = floatval($input['discount'] ?? 0);
-    $totalSale = floatval($input['total_sale'] ?? 0);
-    $paidAmount = floatval($input['paid_amount'] ?? 0);
-    $paymentMethod = !empty($input['payment_method']) ? trim($input['payment_method']) : 'Cash On Hand';
-    $notes = !empty($input['notes']) ? trim($input['notes']) : '';
-    $pricingType = !empty($input['pricing_type']) ? ucfirst($input['pricing_type']) : 'Retail';
-
-    $status = 'Due';
-    if ($paidAmount >= $totalSale && $totalSale > 0) {
-        $status = 'Paid';
-    } elseif ($paidAmount > 0) {
-        $status = 'Partial';
+    $userId = (int) $_SESSION['user']['id'];
+    $branchName = trim((string) ($input['branch'] ?? ''));
+    if ($branchName === '') {
+        throw new InvalidArgumentException('Choose a branch for this sale.');
     }
 
-    // Generate consecutive clean invoice number e.g. #4, #5
-    $nextId = $pdo->query("SELECT IFNULL(MAX(id), 0) + 1 FROM sales")->fetchColumn();
-    $invNum = '#' . $nextId;
-
-    // Items summary
-    $items = $input['items'] ?? [];
-    $itemNames = [];
-    foreach ($items as $it) {
-        $itemNames[] = ($it['qty'] ?? 1) . 'x ' . ($it['name'] ?? 'Item');
-    }
-    $itemsSummary = !empty($itemNames) ? implode(', ', $itemNames) : '1x Electronics item';
-
-    $stmt = $pdo->prepare("
-        INSERT INTO sales 
-        (invoice_number, customer_name, phone, branch, sale_date, return_date, year, month, subtotal, discount, total_sale, paid_amount, payment_method, notes, items_summary, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ");
-    $stmt->execute([
-        $invNum, $customerName, $phone, $branch, $saleDate, $returnDate, $year, $month,
-        $subtotal, $discount, $totalSale, $paidAmount, $paymentMethod, $notes, $itemsSummary, $status
-    ]);
-
-    $saleId = $pdo->lastInsertId();
-
-    // Insert line items with full linkage for invoices.php and sales_items.php
-    if (!empty($items)) {
-        $stmtItem = $pdo->prepare("
-            INSERT INTO sale_items 
-            (sale_id, transaction_id, product_id, product_name, qty, unit_price, total_price, unit, sold_price, wholesale_price, sale_type, branch, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ");
-        $stmtStock = $pdo->prepare("UPDATE products SET stock_qty = GREATEST(0, stock_qty - ?) WHERE id = ?");
-
-        foreach ($items as $it) {
-            $qty = intval($it['qty'] ?? 1);
-            $uPrice = floatval($it['unitPrice'] ?? $it['price'] ?? 0);
-            $tPrice = $qty * $uPrice;
-            $pId = !empty($it['id']) ? intval($it['id']) : null;
-            $unit = !empty($it['unit']) ? $it['unit'] : 'Pcs';
-            $whPrice = floatval($it['wholesalePrice'] ?? 0);
-
-            $stmtItem->execute([
-                $saleId,
-                $invNum,
-                $pId,
-                $it['name'] ?? 'Item',
-                $qty,
-                $uPrice,
-                $tPrice,
-                $unit,
-                $uPrice,
-                $whPrice,
-                $pricingType,
-                $branch,
-                $cashier,
-                $saleDate
-            ]);
-
-            if (!empty($pId)) {
-                $stmtStock->execute([$qty, $pId]);
-            }
-        }
+    $db = erp_db();
+    $branchQuery = $db->prepare("SELECT id FROM branches WHERE name = ? AND status = 'active' LIMIT 1");
+    $branchQuery->bind_param('s', $branchName);
+    $branchQuery->execute();
+    $branchRow = $branchQuery->get_result()->fetch_assoc();
+    $branchQuery->close();
+    $branchId = $branchRow === null ? 0 : (int) $branchRow['id'];
+    if (
+        $branchId <= 0
+        || !ErpAuth::canAccessBranch($db, $userId, $branchId)
+        || !ErpAuth::hasPermission($db, $userId, $branchId, 'sales.create')
+    ) {
+        ErpSecurity::jsonResponse(['success' => false, 'error' => 'You cannot create sales for this branch.'], 403);
     }
 
-    // Record payment if paidAmount > 0
-    if ($paidAmount > 0) {
-        $refCode = 'REF-' . rand(100000, 999999);
-        $stmtPay = $pdo->prepare("INSERT INTO payments (sale_id, invoice_number, amount, payment_method, reference_code, notes) VALUES (?, ?, ?, ?, ?, ?)");
-        $stmtPay->execute([$saleId, $invNum, $paidAmount, $paymentMethod, $refCode, 'Initial payment at POS']);
-    }
+    $canOverridePrice = ErpAuth::hasPermission($db, $userId, $branchId, 'sales.price_override');
+    $canDiscount = ErpAuth::hasPermission($db, $userId, $branchId, 'sales.discount');
+    $sale = PosSaleService::create(getDB(), $userId, $branchId, $input, $canOverridePrice, $canDiscount);
 
-    // Update customer debt balance if applicable
-    $remainingDebt = max(0, $totalSale - $paidAmount);
-    if ($remainingDebt > 0) {
-        $checkCust = $pdo->prepare("SELECT id FROM customers WHERE name = ?");
-        $checkCust->execute([$customerName]);
-        if ($checkCust->fetchColumn()) {
-            $stmtCust = $pdo->prepare("UPDATE customers SET balance = balance + ? WHERE name = ?");
-            $stmtCust->execute([$remainingDebt, $customerName]);
-        } else {
-            $stmtCust = $pdo->prepare("UPDATE customers SET balance = balance + ? WHERE code = 'walk-in'");
-            $stmtCust->execute([$remainingDebt]);
-        }
-    }
-
-    echo json_encode([
+    ErpSecurity::jsonResponse([
         'success' => true,
-        'saleId' => $saleId,
-        'invoiceNumber' => $invNum,
-        'customerName' => $customerName,
-        'date' => $saleDate,
-        'totalSale' => $totalSale,
-        'paidAmount' => $paidAmount,
-        'remainingDebt' => $remainingDebt
+        'saleId' => $sale['sale_id'],
+        'invoiceNumber' => $sale['sale_no'],
+        'customerName' => $sale['customer_name'],
+        'date' => $sale['date'],
+        'subtotal' => $sale['subtotal'],
+        'totalSale' => $sale['total_sale'],
+        'paidAmount' => $sale['paid_amount'],
+        'remainingDebt' => $sale['remaining_debt'],
     ]);
-} catch (Exception $e) {
-    http_response_code(500);
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+} catch (InvalidArgumentException $exception) {
+    ErpSecurity::jsonResponse(['success' => false, 'error' => $exception->getMessage()], 422);
+} catch (Throwable $exception) {
+    error_log('POS sale creation failed: ' . $exception->getMessage());
+    ErpSecurity::jsonResponse(
+        ['success' => false, 'error' => 'The sale could not be saved. No sale, payment, or stock changes were kept.'],
+        500
+    );
 }

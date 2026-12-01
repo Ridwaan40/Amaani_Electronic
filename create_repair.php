@@ -13,6 +13,64 @@ function safeRedirect($url) {
     }
 }
 
+function resolveRepairCustomer(PDO $pdo, int $customerId, string $name, string $phone, int $branchId, int $userId): int {
+    $name = trim($name);
+    $phone = trim($phone);
+    if ($name === '' || strlen($name) > 150 || strlen($phone) > 30) {
+        throw new InvalidArgumentException('Enter a customer name and a phone number no longer than 30 characters.');
+    }
+
+    $normalizedPhone = preg_replace('/\D+/', '', $phone);
+    $normalizedPhone = $normalizedPhone === '' ? null : $normalizedPhone;
+    if ($normalizedPhone !== null && strlen($normalizedPhone) > 20) {
+        throw new InvalidArgumentException('The customer phone number is too long.');
+    }
+
+    if ($customerId > 0) {
+        $customerQuery = $pdo->prepare(
+            "SELECT id FROM customers WHERE id = ? AND status = 'active' AND deleted_at IS NULL LIMIT 1"
+        );
+        $customerQuery->execute([$customerId]);
+        if (!$customerQuery->fetchColumn()) {
+            throw new InvalidArgumentException('Choose an active customer or enter a new customer name.');
+        }
+        return $customerId;
+    }
+
+    if ($normalizedPhone === null) {
+        $customerQuery = $pdo->prepare(
+            "SELECT id FROM customers WHERE name = ? AND phone_normalized IS NULL "
+            . "AND status = 'active' AND deleted_at IS NULL LIMIT 1"
+        );
+        $customerQuery->execute([$name]);
+    } else {
+        $customerQuery = $pdo->prepare(
+            "SELECT id FROM customers WHERE name = ? AND phone_normalized = ? "
+            . "AND status = 'active' AND deleted_at IS NULL LIMIT 1"
+        );
+        $customerQuery->execute([$name, $normalizedPhone]);
+    }
+    $existingCustomerId = (int) $customerQuery->fetchColumn();
+    if ($existingCustomerId > 0) {
+        return $existingCustomerId;
+    }
+
+    $insertCustomer = $pdo->prepare(
+        'INSERT INTO customers (code, name, phone, phone_normalized, home_branch_id, created_by) '
+        . 'VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    $insertCustomer->execute([
+        'CUS-' . strtoupper(bin2hex(random_bytes(6))),
+        $name,
+        $phone === '' ? null : $phone,
+        $normalizedPhone,
+        $branchId,
+        $userId > 0 ? $userId : null,
+    ]);
+
+    return (int) $pdo->lastInsertId();
+}
+
 $errorMsg = '';
 
 // Edit Mode check
@@ -32,9 +90,41 @@ if ($editId > 0) {
 
 // Fetch all Customers, Technicians, Services, and Products
 $customers = $pdo->query("SELECT id, name, phone FROM customers ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
-$technicians = $pdo->query("SELECT id, name, specialty, phone FROM technicians WHERE status = 'Active' ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
-$services = $pdo->query("SELECT id, name, labor_cost FROM repair_services ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
-$inventoryProducts = $pdo->query("SELECT id, name, barcode, retail_price, stock_qty FROM products ORDER BY name ASC LIMIT 100")->fetchAll(PDO::FETCH_ASSOC);
+$repairBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+if ($repairBranchId <= 0) {
+    $repairBranchId = -1;
+}
+if (!empty($_SESSION['user']['is_super_admin'])) {
+    if ($currentBranch === 'All Branches') {
+        $repairBranchId = 0;
+    } else {
+        $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE name = ? LIMIT 1");
+        $branchStmt->execute([$currentBranch]);
+        $selectedBranchId = (int) $branchStmt->fetchColumn();
+        $repairBranchId = $selectedBranchId > 0 ? $selectedBranchId : -1;
+    }
+}
+$technicianStmt = $pdo->prepare(
+    "SELECT id, full_name AS name, phone FROM technicians "
+    . "WHERE status = 'active' AND (? = 0 OR branch_id = ?) ORDER BY full_name ASC"
+);
+$technicianStmt->execute([$repairBranchId, $repairBranchId]);
+$technicians = $technicianStmt->fetchAll(PDO::FETCH_ASSOC);
+$services = $pdo->query(
+    "SELECT id, name, default_labor_price AS labor_cost FROM repair_services "
+    . "WHERE status = 'active' ORDER BY name ASC"
+)->fetchAll(PDO::FETCH_ASSOC);
+$productStmt = $pdo->prepare(
+    "SELECT p.id, p.name, p.barcode, p.retail_price, "
+    . "COALESCE(SUM(sb.qty_on_hand), 0) AS stock_qty "
+    . "FROM products p LEFT JOIN stock_balances sb "
+    . "ON sb.product_id = p.id AND (? = 0 OR sb.branch_id = ?) "
+    . "WHERE p.status = 'active' "
+    . "GROUP BY p.id, p.name, p.barcode, p.retail_price "
+    . "ORDER BY p.name ASC LIMIT 100"
+);
+$productStmt->execute([$repairBranchId, $repairBranchId]);
+$inventoryProducts = $productStmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Handle Form Submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
@@ -52,7 +142,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
     $techId = intval($_POST['technician_id'] ?? 0);
     $techName = 'Unassigned';
     if ($techId > 0) {
-        $tStmt = $pdo->prepare("SELECT name FROM technicians WHERE id = ?");
+        $tStmt = $pdo->prepare("SELECT full_name FROM technicians WHERE id = ?");
         $tStmt->execute([$techId]);
         $techName = $tStmt->fetchColumn() ?: 'Unassigned';
     }
@@ -95,13 +185,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
     if (empty($customerName) || empty($deviceModel) || empty($reportedProblem)) {
         $errorMsg = "Fadlan buuxi Macmiilka, Qalabka (Device Model), iyo Dhibaatada jirta (Problem Description).";
     } else {
+        $jobBranchId = $repairBranchId > 0
+            ? $repairBranchId
+            : (int) ($_SESSION['user']['branch_id'] ?? 0);
+        $userId = (int) ($_SESSION['user']['id'] ?? 0);
+        try {
+            if ($jobBranchId <= 0) {
+                throw new InvalidArgumentException('Choose a valid branch before registering the repair.');
+            }
+            $pdo->beginTransaction();
+            $customerId = resolveRepairCustomer(
+                $pdo,
+                $customerId,
+                $customerName,
+                $customerPhone,
+                $jobBranchId,
+                $userId
+            );
+
         if ($editId > 0) {
             // Reverse old technician balance & old customer repair debt before applying updates
             if ($editJob) {
                 $oldTechId = intval($editJob['technician_id'] ?? 0);
                 $oldTechCost = floatval($editJob['technician_cost'] ?? 0);
                 if ($oldTechId > 0 && $oldTechCost > 0) {
-                    $pdo->prepare("UPDATE technicians SET balance = GREATEST(0, balance - ?) WHERE id = ?")->execute([$oldTechCost, $oldTechId]);
+                    $pdo->prepare("UPDATE technicians SET current_balance = GREATEST(0, current_balance - ?) WHERE id = ?")->execute([$oldTechCost, $oldTechId]);
                 }
 
                 $oldCustId = intval($editJob['customer_id'] ?? 0);
@@ -109,9 +217,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                 $oldDue = max(0, floatval($editJob['total_amount']) - floatval($editJob['paid_amount']));
                 if ($oldDue > 0) {
                     if ($oldCustId > 0) {
-                        $pdo->prepare("UPDATE customers SET balance = GREATEST(0, balance - ?) WHERE id = ?")->execute([$oldDue, $oldCustId]);
+                        $pdo->prepare("UPDATE customers SET current_balance = GREATEST(0, current_balance - ?) WHERE id = ?")->execute([$oldDue, $oldCustId]);
                     } elseif (!empty($oldCustName)) {
-                        $pdo->prepare("UPDATE customers SET balance = GREATEST(0, balance - ?) WHERE name = ?")->execute([$oldDue, $oldCustName]);
+                        $pdo->prepare("UPDATE customers SET current_balance = GREATEST(0, current_balance - ?) WHERE name = ?")->execute([$oldDue, $oldCustName]);
                     }
                 }
             }
@@ -142,52 +250,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
 
             // Credit updated technician's balance
             if ($techId > 0 && $techCost > 0) {
-                $pdo->prepare("UPDATE technicians SET balance = balance + ? WHERE id = ?")->execute([$techCost, $techId]);
+                $pdo->prepare("UPDATE technicians SET current_balance = current_balance + ? WHERE id = ?")->execute([$techCost, $techId]);
             }
 
             // Add updated unpaid repair debt to customer's balance
             $newDue = max(0, $totalAmount - $paidAmount);
             if ($newDue > 0) {
                 if ($customerId > 0) {
-                    $pdo->prepare("UPDATE customers SET balance = balance + ? WHERE id = ?")->execute([$newDue, $customerId]);
+                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE id = ?")->execute([$newDue, $customerId]);
                 } elseif (!empty($customerName)) {
-                    $pdo->prepare("UPDATE customers SET balance = balance + ? WHERE name = ?")->execute([$newDue, $customerName]);
+                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE name = ?")->execute([$newDue, $customerName]);
                 }
             }
         } else {
-            // Generate Job Number e.g. REP-20261124-7890
-            $randomSuffix = rand(1000, 9999);
-            $jobNum = 'REP-' . date('Ymd') . '-' . $randomSuffix;
+            $jobNum = 'REP-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
+            $statusMap = [
+                'Received' => 'received',
+                'In Progress' => 'in_progress',
+                'Ready' => 'ready_for_pickup',
+                'Delivered' => 'delivered',
+            ];
+            $jobStatus = $statusMap[$initialStatus] ?? 'received';
 
             $insert = $pdo->prepare("
-                INSERT INTO repair_jobs 
-                (job_number, customer_id, customer_name, customer_phone, device_model, brand, serial_imei, passcode, reported_problem, diagnostic_notes, technician_id, technician_name, technician_cost, service_id, service_name, service_cost, parts_cost, discount, total_amount, paid_amount, status, payment_method, intake_date, expected_date, branch, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO repair_jobs
+                (job_no, branch_id, customer_id, device_name, brand, serial_imei, reported_problem,
+                 diagnostic_notes, technician_id, technician_cost, status, intake_date,
+                 expected_completion_date, service_description, service_price, discount_amount, created_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $insert->execute([
-                $jobNum, $customerId ?: null, $customerName, $customerPhone,
-                $deviceModel, $brand, $serialImei, $passcode,
-                $reportedProblem, $diagnosticNotes,
-                $techId ?: null, $techName, $techCost,
-                $serviceId ?: null, $serviceName, $serviceCost,
-                $partsCost, $discount, $totalAmount, $paidAmount,
-                $initialStatus, $paymentMethod, $intakeDate, $expectedDate,
-                $branch, $createdBy
+                $jobNum, $jobBranchId, $customerId, $deviceModel, $brand ?: null, $serialImei ?: null,
+                $reportedProblem, $diagnosticNotes ?: null, $techId ?: null, $techCost, $jobStatus,
+                $intakeDate, $expectedDate, $serviceName ?: null, $serviceCost, $discount,
+                $userId > 0 ? $userId : null
             ]);
             $savedId = $pdo->lastInsertId();
 
             // Credit technician's balance if technician cost assigned
             if ($techId > 0 && $techCost > 0) {
-                $pdo->prepare("UPDATE technicians SET balance = balance + ? WHERE id = ?")->execute([$techCost, $techId]);
+                $pdo->prepare("UPDATE technicians SET current_balance = current_balance + ? WHERE id = ?")->execute([$techCost, $techId]);
             }
 
             // Add unpaid repair debt to customer's balance
             $newDue = max(0, $totalAmount - $paidAmount);
             if ($newDue > 0) {
                 if ($customerId > 0) {
-                    $pdo->prepare("UPDATE customers SET balance = balance + ? WHERE id = ?")->execute([$newDue, $customerId]);
+                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE id = ?")->execute([$newDue, $customerId]);
                 } elseif (!empty($customerName)) {
-                    $pdo->prepare("UPDATE customers SET balance = balance + ? WHERE name = ?")->execute([$newDue, $customerName]);
+                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE name = ?")->execute([$newDue, $customerName]);
                 }
             }
         }
@@ -227,7 +338,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
             }
         }
 
-        safeRedirect("repair_ticket.php?id=" . $savedId);
+            $pdo->commit();
+            safeRedirect("repair_ticket.php?id=" . $savedId);
+        } catch (InvalidArgumentException $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $errorMsg = $exception->getMessage();
+        } catch (Throwable $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Repair job save failed: ' . $exception->getMessage());
+            $errorMsg = 'The repair job could not be saved. No repair or customer changes were kept.';
+        }
     }
 }
 ?>
@@ -296,8 +420,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                                 <select id="customer-select" onchange="onCustomerSelectChange(this)" class="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-medium">
                                     <option value="">-- Choose Existing Customer or type below --</option>
                                     <?php foreach ($customers as $c): ?>
-                                        <option value="<?= $c['id'] ?>" data-name="<?= htmlspecialchars($c['name']) ?>" data-phone="<?= htmlspecialchars($c['phone']) ?>" <?= ($editJob && $editJob['customer_id'] == $c['id']) ? 'selected' : '' ?>>
-                                            <?= htmlspecialchars($c['name']) ?> (<?= htmlspecialchars($c['phone']) ?>)
+                                        <option value="<?= $c['id'] ?>" data-name="<?= htmlspecialchars($c['name']) ?>" data-phone="<?= htmlspecialchars($c['phone'] ?? '') ?>" <?= ($editJob && $editJob['customer_id'] == $c['id']) ? 'selected' : '' ?>>
+                                            <?= htmlspecialchars($c['name']) ?> (<?= htmlspecialchars($c['phone'] ?? '') ?>)
                                         </option>
                                     <?php endforeach; ?>
                                 </select>
@@ -374,7 +498,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                                     <option value="0">-- Select Technician --</option>
                                     <?php foreach ($technicians as $t): ?>
                                         <option value="<?= $t['id'] ?>" <?= ($editJob && $editJob['technician_id'] == $t['id']) ? 'selected' : '' ?>>
-                                            <?= htmlspecialchars($t['name']) ?> (<?= htmlspecialchars($t['specialty']) ?>)
+                                            <?= htmlspecialchars($t['name']) ?>
                                         </option>
                                     <?php endforeach; ?>
                                 </select>

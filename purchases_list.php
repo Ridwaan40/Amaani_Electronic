@@ -18,48 +18,114 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 }
 
 // Search and filter parameters
-$supplierQ = trim($_GET['supplier'] ?? '');
-$phoneQ = trim($_GET['phone'] ?? '');
-$typeQ = trim($_GET['type'] ?? 'All');
-$methodQ = trim($_GET['method'] ?? 'All');
-$startDate = trim($_GET['start_date'] ?? '');
-$endDate = trim($_GET['end_date'] ?? '');
-$limit = intval($_GET['limit'] ?? 10);
-if ($limit <= 0) $limit = 10;
+$getString = static function (string $key, string $default = ''): string {
+    return isset($_GET[$key]) && is_string($_GET[$key]) ? trim($_GET[$key]) : $default;
+};
+$supplierQ = $getString('supplier');
+$phoneQ = $getString('phone');
+$typeQ = $getString('type', 'All');
+$methodQ = $getString('method', 'All');
+$startDate = $getString('start_date');
+$endDate = $getString('end_date');
+$requestedLimit = isset($_GET['limit']) && is_scalar($_GET['limit']) ? (int) $_GET['limit'] : 10;
+$limit = in_array($requestedLimit, [10, 25, 50], true) ? $requestedLimit : 10;
 
-$where = "WHERE 1=1";
-if ($supplierQ) {
-    $where .= " AND supplier_name LIKE " . $pdo->quote("%$supplierQ%");
+$purchaseTypeExpression = "CASE "
+    . "WHEN p.paid_amount > 0 AND p.balance_amount > 0 THEN 'Cash & Credit' "
+    . "WHEN p.paid_amount > 0 THEN 'Cash' ELSE 'Credit' END";
+$fromSql = 'FROM purchases p '
+    . 'LEFT JOIN suppliers s ON s.id = p.supplier_id '
+    . 'LEFT JOIN users creator ON creator.id = p.created_by';
+$where = 'WHERE 1 = 1';
+$queryParams = [];
+
+if ($supplierQ !== '') {
+    $where .= ' AND s.name LIKE ?';
+    $queryParams[] = '%' . $supplierQ . '%';
 }
-if ($phoneQ) {
-    $where .= " AND phone LIKE " . $pdo->quote("%$phoneQ%");
+if ($phoneQ !== '') {
+    $where .= ' AND s.phone LIKE ?';
+    $queryParams[] = '%' . $phoneQ . '%';
 }
-if ($typeQ !== 'All' && !empty($typeQ)) {
-    $where .= " AND type = " . $pdo->quote($typeQ);
+if ($typeQ !== 'All' && $typeQ !== '') {
+    $where .= ' AND ' . $purchaseTypeExpression . ' = ?';
+    $queryParams[] = $typeQ;
 }
-if ($methodQ !== 'All' && !empty($methodQ)) {
-    $where .= " AND payment_method = " . $pdo->quote($methodQ);
+if ($methodQ !== 'All' && $methodQ !== '') {
+    $paymentMethodCodes = [
+        'ZAAD' => 'zaad',
+        'e-Dahab' => 'edahab',
+        'Cash On Hand' => 'cash',
+        'Bank Transfer' => 'bank',
+    ];
+    $where .= " AND EXISTS (SELECT 1 FROM supplier_payments payment_filter "
+        . 'JOIN payment_methods method_filter ON method_filter.id = payment_filter.payment_method_id '
+        . "WHERE payment_filter.purchase_id = p.id AND payment_filter.purpose = 'purchase' "
+        . "AND payment_filter.status = 'posted' AND method_filter.code = ?)";
+    $queryParams[] = $paymentMethodCodes[$methodQ] ?? $methodQ;
 }
-if ($startDate) {
-    $where .= " AND purchase_date >= " . $pdo->quote($startDate);
+if ($startDate !== '') {
+    $where .= ' AND p.purchase_date >= ?';
+    $queryParams[] = $startDate;
 }
-if ($endDate) {
-    $where .= " AND purchase_date <= " . $pdo->quote($endDate);
+if ($endDate !== '') {
+    $where .= ' AND p.purchase_date <= ?';
+    $queryParams[] = $endDate;
 }
 
-$sql = "SELECT * FROM purchases $where ORDER BY id DESC LIMIT $limit";
-$purchases = $pdo->query($sql)->fetchAll();
-$totalRecords = $pdo->query("SELECT COUNT(*) FROM purchases $where")->fetchColumn();
+$paymentMethodLabelSql = "CASE method_summary.code "
+    . "WHEN 'zaad' THEN 'ZAAD' WHEN 'edahab' THEN 'e-Dahab' "
+    . "WHEN 'cash' THEN 'Cash On Hand' WHEN 'bank' THEN 'Bank Transfer' "
+    . "WHEN 'trade_in' THEN 'Trade-in Credit' ELSE method_summary.name END";
+$paymentSummarySql = 'LEFT JOIN ('
+    . 'SELECT payment.purchase_id, GROUP_CONCAT(DISTINCT ' . $paymentMethodLabelSql
+    . " ORDER BY method_summary.code SEPARATOR ', ') AS payment_method "
+    . 'FROM supplier_payments payment '
+    . 'JOIN payment_methods method_summary ON method_summary.id = payment.payment_method_id '
+    . "WHERE payment.purpose = 'purchase' AND payment.status = 'posted' "
+    . 'GROUP BY payment.purchase_id'
+    . ') payment_summary ON payment_summary.purchase_id = p.id';
+$returnSummarySql = 'LEFT JOIN ('
+    . 'SELECT pr.purchase_id, SUM(pr.total_amount) AS return_value, '
+    . 'SUM(COALESCE(return_items.returned_qty, 0)) AS returned_qty '
+    . 'FROM purchase_returns pr '
+    . 'LEFT JOIN (SELECT return_id, SUM(qty) AS returned_qty '
+    . 'FROM purchase_return_items GROUP BY return_id) return_items '
+    . 'ON return_items.return_id = pr.id '
+    . "WHERE pr.status = 'completed' AND pr.purchase_id IS NOT NULL "
+    . 'GROUP BY pr.purchase_id'
+    . ') return_summary ON return_summary.purchase_id = p.id';
+$selectSql = 'SELECT p.*, '
+    . "COALESCE(s.name, 'INVENTORY STORE') AS supplier_name, "
+    . "COALESCE(s.phone, 'N/A') AS phone, "
+    . $purchaseTypeExpression . ' AS type, '
+    . 'p.discount_amount AS discount, p.net_total AS net_price, '
+    . 'p.additional_cost AS additionals, p.balance_amount AS balance, '
+    . 'COALESCE(return_summary.returned_qty, 0) AS returned_qty, '
+    . 'COALESCE(return_summary.return_value, 0) AS return_value, '
+    . "COALESCE(payment_summary.payment_method, '—') AS payment_method, "
+    . "COALESCE(creator.full_name, 'N/A') AS created_user "
+    . $fromSql . ' ' . $paymentSummarySql . ' ' . $returnSummarySql . ' ' . $where;
+$purchasesStatement = $pdo->prepare($selectSql . ' ORDER BY p.id DESC LIMIT ' . $limit);
+$purchasesStatement->execute($queryParams);
+$purchases = $purchasesStatement->fetchAll(PDO::FETCH_ASSOC);
 
-// Load all purchase items grouped by purchase_id for receipt printing
+$countStatement = $pdo->prepare('SELECT COUNT(*) ' . $fromSql . ' ' . $where);
+$countStatement->execute($queryParams);
+$totalRecords = (int) $countStatement->fetchColumn();
+
+// Load purchase items grouped by purchase for receipt printing.
 $allPurchaseItems = [];
-$piRows = $pdo->query("SELECT * FROM purchase_items ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
+$piRows = $pdo->query(
+    'SELECT pi.purchase_id, p.name AS product_name, pi.qty, pi.unit_cost, pi.line_total '
+    . 'FROM purchase_items pi LEFT JOIN products p ON p.id = pi.product_id ORDER BY pi.id ASC'
+)->fetchAll(PDO::FETCH_ASSOC);
 foreach ($piRows as $pi) {
     $allPurchaseItems[$pi['purchase_id']][] = [
-        'name'  => $pi['product_name'] ?: 'N/A',
+        'name'  => ($pi['product_name'] ?? '') ?: 'N/A',
         'qty'   => floatval($pi['qty']),
-        'cost'  => floatval($pi['last_price'] ?? $pi['wholesale_price'] ?? 0),
-        'total' => floatval($pi['total_cost'] ?? 0)
+        'cost'  => floatval($pi['unit_cost'] ?? 0),
+        'total' => floatval($pi['line_total'] ?? 0)
     ];
 }
 ?>
@@ -186,6 +252,7 @@ foreach ($piRows as $pi) {
                         <th class="py-3 px-3 text-right">Additionals ⇅</th>
                         <th class="py-3 px-3 text-right">Paid Amount ⇅</th>
                         <th class="py-3 px-3 text-right">Balance ⇅</th>
+                        <th class="py-3 px-3 text-right">Returns (Qty / Value) ⇅</th>
                         <th class="py-3 px-3 text-center">Paid Date ⇅</th>
                         <th class="py-3 px-3 text-center">Method ⇅</th>
                         <th class="py-3 px-3 text-center">Created User ⇅</th>
@@ -195,33 +262,35 @@ foreach ($piRows as $pi) {
                 <tbody id="purchases-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($purchases)): ?>
                     <tr>
-                        <td colspan="14" class="py-12 text-center text-slate-400 font-medium">
+                        <td colspan="15" class="py-12 text-center text-slate-400 font-medium">
                             No purchase transaction records found.
                         </td>
                     </tr>
                     <?php else: ?>
                     <?php foreach ($purchases as $p): 
                         $purchaseNo = !empty($p['purchase_no']) ? $p['purchase_no'] : '#' . $p['id'];
+                        $supplierName = (string) ($p['supplier_name'] ?? 'INVENTORY STORE');
+                        $supplierPhone = (string) ($p['phone'] ?? 'N/A');
                         $pData = [
                             'id'            => $p['id'],
                             'purchase_no'   => $purchaseNo,
-                            'supplier_name' => $p['supplier_name'] ?: 'INVENTORY STORE',
-                            'phone'         => $p['phone'] ?: '0634531454',
-                            'purchase_date' => $p['purchase_date'] ?: date('Y-m-d'),
-                            'subtotal'      => floatval($p['subtotal']),
-                            'discount'      => floatval($p['discount']),
-                            'net_price'     => floatval($p['net_price']),
-                            'additionals'   => floatval($p['additionals']),
-                            'paid_amount'   => floatval($p['paid_amount']),
-                            'balance'       => floatval($p['balance']),
+                            'supplier_name' => $supplierName,
+                            'phone'         => $supplierPhone,
+                            'purchase_date' => $p['purchase_date'] ?? date('Y-m-d'),
+                            'subtotal'      => floatval($p['subtotal'] ?? 0),
+                            'discount'      => floatval($p['discount'] ?? 0),
+                            'net_price'     => floatval($p['net_price'] ?? 0),
+                            'additionals'   => floatval($p['additionals'] ?? 0),
+                            'paid_amount'   => floatval($p['paid_amount'] ?? 0),
+                            'balance'       => floatval($p['balance'] ?? 0),
                             'items'         => $allPurchaseItems[$p['id']] ?? []
                         ];
                         $pJson = htmlspecialchars(json_encode($pData, JSON_UNESCAPED_UNICODE), ENT_QUOTES);
                     ?>
                     <tr class="hover:bg-slate-50 transition-colors">
                         <td class="py-3 px-3 font-mono font-black text-slate-900"><?= htmlspecialchars($purchaseNo) ?></td>
-                        <td class="py-3 px-3 font-black text-slate-900 uppercase"><?= htmlspecialchars($p['supplier_name']) ?></td>
-                        <td class="py-3 px-3 font-mono text-slate-600 font-medium"><?= htmlspecialchars($p['phone'] ?: '0634531454') ?></td>
+                        <td class="py-3 px-3 font-black text-slate-900 uppercase"><?= htmlspecialchars($supplierName) ?></td>
+                        <td class="py-3 px-3 font-mono text-slate-600 font-medium"><?= htmlspecialchars($supplierPhone) ?></td>
                         <td class="py-3 px-3">
                             <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-red-50 text-red-700 border border-red-200">
                                 <?= htmlspecialchars($p['type']) ?>
@@ -233,6 +302,14 @@ foreach ($piRows as $pi) {
                         <td class="py-3 px-3 text-right text-slate-400 font-mono">$<?= number_format($p['additionals'], 2) ?></td>
                         <td class="py-3 px-3 text-right font-black text-red-600 font-mono">$<?= number_format($p['paid_amount'], 2) ?></td>
                         <td class="py-3 px-3 text-right font-black text-red-600 font-mono">$<?= number_format($p['balance'], 2) ?></td>
+                        <td class="py-3 px-3 text-right font-mono">
+                            <?php if ((float) $p['returned_qty'] > 0): ?>
+                                <span class="font-bold text-amber-700"><?= number_format((float) $p['returned_qty'], 3) ?> qty</span>
+                                <span class="block text-slate-600">$<?= number_format((float) $p['return_value'], 2) ?></span>
+                            <?php else: ?>
+                                <span class="text-slate-400">—</span>
+                            <?php endif; ?>
+                        </td>
                         <td class="py-3 px-3 text-center text-slate-600 font-mono text-[11px]"><?= htmlspecialchars($p['purchase_date']) ?></td>
                         <td class="py-3 px-3 text-center font-bold text-slate-700"><?= htmlspecialchars($p['payment_method']) ?></td>
                         <td class="py-3 px-3 text-center text-slate-600 font-medium">

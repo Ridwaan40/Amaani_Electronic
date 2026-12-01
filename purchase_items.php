@@ -1,35 +1,132 @@
 <?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/backend/bootstrap.php';
+
+ErpSecurity::startSession();
+$currentUser = ErpAuth::requireUser();
+$db = erp_db();
+$branchId = (int) $currentUser['branch_id'];
+ErpAuth::requirePermission($db, 'purchases.view', $branchId);
+$canCreatePurchase = ErpAuth::hasPermission($db, (int) $currentUser['id'], $branchId, 'purchases.create');
+$canCreateReturn = ErpAuth::hasPermission($db, (int) $currentUser['id'], $branchId, 'purchase_returns.create')
+    && ErpAuth::hasPermission($db, (int) $currentUser['id'], $branchId, 'purchase_returns.approve');
+
+$productQ = isset($_GET['product']) && is_string($_GET['product']) ? trim($_GET['product']) : '';
+$supplierQ = isset($_GET['supplier']) && is_string($_GET['supplier']) ? trim($_GET['supplier']) : 'All';
+$startDate = isset($_GET['start_date']) && is_string($_GET['start_date']) ? trim($_GET['start_date']) : '';
+$endDate = isset($_GET['end_date']) && is_string($_GET['end_date']) ? trim($_GET['end_date']) : '';
+$requestedLimit = filter_var($_GET['limit'] ?? 10, FILTER_VALIDATE_INT);
+$limit = in_array($requestedLimit, [10, 25, 50], true) ? $requestedLimit : 10;
+$filterError = '';
+
+$isValidDate = static function (string $date): bool {
+    if ($date === '') {
+        return true;
+    }
+
+    $parsed = DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+    $errors = DateTimeImmutable::getLastErrors();
+    return $parsed !== false
+        && $parsed->format('Y-m-d') === $date
+        && ($errors === false || $errors['warning_count'] === 0 && $errors['error_count'] === 0);
+};
+
+if (!$isValidDate($startDate) || !$isValidDate($endDate)) {
+    $filterError = 'Enter valid start and end dates.';
+} elseif ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
+    $filterError = 'The start date cannot be later than the end date.';
+}
+
+$supplierIdFilter = 0;
+if ($supplierQ !== '' && $supplierQ !== 'All') {
+    $supplierIdFilter = filter_var($supplierQ, FILTER_VALIDATE_INT);
+    if ($supplierIdFilter === false || $supplierIdFilter <= 0) {
+        $supplierIdFilter = -1;
+    }
+}
+
+$items = [];
+$totalItems = 0;
+$suppliers = [];
+if ($filterError === '') {
+    try {
+        $supplierQuery = $db->prepare(
+            "SELECT DISTINCT s.id, s.name FROM purchase_items pi "
+            . "JOIN purchases pu ON pu.id = pi.purchase_id AND pu.branch_id = ? AND pu.status = 'received' "
+            . 'JOIN suppliers s ON s.id = pu.supplier_id ORDER BY s.name, s.id'
+        );
+        $supplierQuery->bind_param('i', $branchId);
+        $supplierQuery->execute();
+        $suppliers = $supplierQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+        $supplierQuery->close();
+
+        $itemsQuery = $db->prepare(
+            "SELECT pi.id, pu.id AS purchase_id, p.name AS product_name, pi.qty, pi.returned_qty, "
+            . 'pi.unit_cost AS last_price, '
+            . 'ROUND(pi.additional_cost_per_unit * pi.qty, 2) AS add_cost, pi.line_total AS total_cost, '
+            . 'GREATEST(pi.qty - pi.returned_qty, 0) AS remaining_qty, s.name AS supplier, '
+            . "COALESCE(u.full_name, '') AS created_user, pu.purchase_date AS purchased_date "
+            . 'FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id '
+            . 'JOIN products p ON p.id = pi.product_id JOIN suppliers s ON s.id = pu.supplier_id '
+            . 'LEFT JOIN users u ON u.id = pu.created_by '
+            . "WHERE pu.branch_id = ? AND pu.status = 'received' "
+            . "AND (? = '' OR p.name LIKE ?) AND (? = 0 OR s.id = ?) "
+            . "AND (? = '' OR pu.purchase_date >= ?) AND (? = '' OR pu.purchase_date <= ?) "
+            . "ORDER BY pi.id DESC LIMIT $limit"
+        );
+        $productPattern = '%' . $productQ . '%';
+        $startDateParam = $startDate;
+        $endDateParam = $endDate;
+        $itemsQuery->bind_param(
+            'issiissss',
+            $branchId,
+            $productQ,
+            $productPattern,
+            $supplierIdFilter,
+            $supplierIdFilter,
+            $startDate,
+            $startDateParam,
+            $endDate,
+            $endDateParam
+        );
+        $itemsQuery->execute();
+        $items = $itemsQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+        $itemsQuery->close();
+
+        $countQuery = $db->prepare(
+            "SELECT COUNT(*) AS total FROM purchase_items pi "
+            . 'JOIN purchases pu ON pu.id = pi.purchase_id '
+            . 'JOIN products p ON p.id = pi.product_id JOIN suppliers s ON s.id = pu.supplier_id '
+            . "WHERE pu.branch_id = ? AND pu.status = 'received' "
+            . "AND (? = '' OR p.name LIKE ?) AND (? = 0 OR s.id = ?) "
+            . "AND (? = '' OR pu.purchase_date >= ?) AND (? = '' OR pu.purchase_date <= ?)"
+        );
+        $countQuery->bind_param(
+            'issiissss',
+            $branchId,
+            $productQ,
+            $productPattern,
+            $supplierIdFilter,
+            $supplierIdFilter,
+            $startDate,
+            $startDateParam,
+            $endDate,
+            $endDateParam
+        );
+        $countQuery->execute();
+        $totalItems = (int) $countQuery->get_result()->fetch_assoc()['total'];
+        $countQuery->close();
+    } catch (Throwable $exception) {
+        error_log('Purchase items ledger query failed: ' . $exception->getMessage());
+        $items = [];
+        $totalItems = 0;
+        $filterError = 'Purchase records could not be loaded. Please reload or contact an administrator.';
+    }
+}
+
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
-
-// Filter inputs
-$productQ = trim($_GET['product'] ?? '');
-$supplierQ = trim($_GET['supplier'] ?? 'All');
-$startDate = trim($_GET['start_date'] ?? '');
-$endDate = trim($_GET['end_date'] ?? '');
-$limit = intval($_GET['limit'] ?? 10);
-if ($limit <= 0) $limit = 10;
-
-$where = "WHERE 1=1";
-if ($productQ) {
-    $where .= " AND product_name LIKE " . $pdo->quote("%$productQ%");
-}
-if ($supplierQ !== 'All' && !empty($supplierQ)) {
-    $where .= " AND supplier = " . $pdo->quote($supplierQ);
-}
-if ($startDate) {
-    $where .= " AND purchased_date >= " . $pdo->quote($startDate . ' 00:00:00');
-}
-if ($endDate) {
-    $where .= " AND purchased_date <= " . $pdo->quote($endDate . ' 23:59:59');
-}
-
-$sql = "SELECT * FROM purchase_items $where ORDER BY id DESC LIMIT $limit";
-$items = $pdo->query($sql)->fetchAll();
-$totalItems = $pdo->query("SELECT COUNT(*) FROM purchase_items $where")->fetchColumn();
-
-// Fetch distinct suppliers for filter dropdown
-$suppliers = $pdo->query("SELECT DISTINCT supplier FROM purchase_items WHERE supplier IS NOT NULL AND supplier != ''")->fetchAll(PDO::FETCH_COLUMN);
 ?>
 
 <main class="space-y-4 animate-fade-in">
@@ -44,11 +141,19 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier FROM purchase_items WHERE sup
                 <p class="text-xs text-slate-500 font-medium">Manage product purchases, supplier cost allocations, and inventory stock inflows.</p>
             </div>
         </div>
-        <a href="create_purchase.php" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer">
-            <i data-lucide="plus" class="w-4 h-4"></i>
-            <span>+ Add Purchase</span>
-        </a>
+        <?php if ($canCreatePurchase): ?>
+            <a href="create_purchase.php" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer">
+                <i data-lucide="plus" class="w-4 h-4"></i>
+                <span>+ Add Purchase</span>
+            </a>
+        <?php endif; ?>
     </div>
+
+    <?php if ($filterError !== ''): ?>
+        <div class="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-900 text-xs font-bold" role="alert">
+            <?= htmlspecialchars($filterError, ENT_QUOTES, 'UTF-8') ?>
+        </div>
+    <?php endif; ?>
 
     <!-- Filter Bar Card (Image 4) -->
     <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
@@ -70,7 +175,7 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier FROM purchase_items WHERE sup
                     <select name="supplier" class="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none bg-white">
                         <option value="All">All Suppliers</option>
                         <?php foreach ($suppliers as $s): ?>
-                            <option value="<?= htmlspecialchars($s) ?>" <?= $supplierQ === $s ? 'selected' : '' ?>><?= htmlspecialchars($s) ?></option>
+                            <option value="<?= (int) $s['id'] ?>" <?= $supplierQ === (string) $s['id'] ? 'selected' : '' ?>><?= htmlspecialchars($s['name'], ENT_QUOTES, 'UTF-8') ?></option>
                         <?php endforeach; ?>
                     </select>
                 </div>
@@ -135,7 +240,7 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier FROM purchase_items WHERE sup
                         <th class="py-3 px-3 text-right">UNIT COST ⇅</th>
                         <th class="py-3 px-3 text-right">ADD COST ⇅</th>
                         <th class="py-3 px-3 text-right">TOTAL COST ⇅</th>
-                        <th class="py-3 px-3 text-center">REMAINING ⇅</th>
+                        <th class="py-3 px-3 text-center">RETURNED / REMAINING ⇅</th>
                         <th class="py-3 px-3">SUPPLIER ⇅</th>
                         <th class="py-3 px-3 text-center">CREATED USER ⇅</th>
                         <th class="py-3 px-3 text-center">PURCHASED DATE ⇅</th>
@@ -168,10 +273,16 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier FROM purchase_items WHERE sup
                                 <?= $it['qty'] ?>
                             </span>
                         </td>
-                        <td class="py-3 px-3 text-right font-mono font-bold text-slate-800">$<?= number_format($it['last_price'], 2) ?></td>
-                        <td class="py-3 px-3 text-right font-mono text-slate-400">$<?= number_format($it['add_cost'], 2) ?></td>
-                        <td class="py-3 px-3 text-right font-mono font-black text-red-600">$<?= number_format($it['total_cost'], 2) ?></td>
-                        <td class="py-3 px-3 text-center text-slate-500 font-mono"><?= $it['remaining_qty'] ?: '-' ?></td>
+                        <td class="py-3 px-3 text-right font-mono font-bold text-slate-800">$<?= number_format((float) $it['last_price'], 2) ?></td>
+                        <td class="py-3 px-3 text-right font-mono text-slate-400">$<?= number_format((float) $it['add_cost'], 2) ?></td>
+                        <td class="py-3 px-3 text-right font-mono font-black text-red-600">$<?= number_format((float) $it['total_cost'], 2) ?></td>
+                        <td class="py-3 px-3 text-center font-mono">
+                            <span class="text-slate-600"><?= number_format((float) $it['returned_qty'], 3) ?></span>
+                            <span class="text-slate-400"> / </span>
+                            <span class="<?= (float) $it['remaining_qty'] > 0 ? 'text-emerald-700 font-bold' : 'text-slate-400' ?>">
+                                <?= number_format((float) $it['remaining_qty'], 3) ?>
+                            </span>
+                        </td>
                         <td class="py-3 px-3 font-medium text-slate-700"><?= htmlspecialchars($it['supplier'] ?: 'INVENTORY STORE') ?></td>
                         <td class="py-3 px-3 text-center text-slate-600">
                             <span class="inline-flex items-center gap-1 text-[11px] font-medium">
@@ -187,10 +298,16 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier FROM purchase_items WHERE sup
                         </td>
                         <!-- Action (Image 4: Return button) -->
                         <td class="py-3 px-3 text-center">
-                            <a href="create_purchase_return.php?product=<?= urlencode($it['product_name']) ?>&supplier=<?= urlencode($it['supplier']) ?>&cost=<?= $it['last_price'] ?>" class="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] shadow-xs transition-colors">
-                                <i data-lucide="rotate-ccw" class="w-3 h-3"></i>
-                                <span>Return</span>
-                            </a>
+                            <?php if (!$canCreateReturn): ?>
+                                <span class="text-slate-400">—</span>
+                            <?php elseif ((float) $it['remaining_qty'] <= 0): ?>
+                                <span class="text-slate-400 font-bold">Fully Returned</span>
+                            <?php else: ?>
+                                <a href="create_purchase_return.php?purchase_id=<?= (int) $it['purchase_id'] ?>&product=<?= urlencode($it['product_name']) ?>&supplier=<?= urlencode($it['supplier']) ?>&cost=<?= urlencode((string) $it['last_price']) ?>" class="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] shadow-xs transition-colors">
+                                    <i data-lucide="rotate-ccw" class="w-3 h-3"></i>
+                                    <span>Return</span>
+                                </a>
+                            <?php endif; ?>
                         </td>
                     </tr>
                     <?php endforeach; ?>

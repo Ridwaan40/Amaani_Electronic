@@ -163,7 +163,10 @@ $rows = $dataStmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Suppliers with debt + all supplier names for dropdown
 $supplierNames = $pdo->query("SELECT name FROM suppliers ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
-$debtSuppliers = $pdo->query("SELECT id, name, phone, balance FROM suppliers WHERE balance > 0 ORDER BY balance DESC")->fetchAll(PDO::FETCH_ASSOC);
+$debtSuppliers = $pdo->query(
+    "SELECT id, name, phone, current_balance AS balance "
+    . "FROM suppliers WHERE current_balance > 0 ORDER BY current_balance DESC"
+)->fetchAll(PDO::FETCH_ASSOC);
 $totalSupplierDebt = array_sum(array_column($debtSuppliers, 'balance'));
 ?>
 

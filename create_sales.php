@@ -1,15 +1,79 @@
 <?php
+require_once __DIR__ . '/backend/bootstrap.php';
 require_once __DIR__ . '/includes/header.php';
+
+$db = erp_db();
+$user = ErpAuth::requireUser();
+$saleCsrfToken = ErpSecurity::csrfToken();
+
+if (!empty($user['is_super_admin'])) {
+    $branchResult = $db->query("SELECT id, name FROM branches WHERE status = 'active' ORDER BY id");
+    $branches = $branchResult->fetch_all(MYSQLI_ASSOC);
+} else {
+    $branchStatement = $db->prepare(
+        "SELECT DISTINCT b.id, b.name FROM branches b "
+        . "JOIN user_branch_roles ubr ON ubr.user_id = ? "
+        . "AND (ubr.branch_id = b.id OR ubr.branch_id IS NULL) "
+        . "WHERE b.status = 'active' ORDER BY b.id"
+    );
+    $userId = (int) $user['id'];
+    $branchStatement->bind_param('i', $userId);
+    $branchStatement->execute();
+    $branches = $branchStatement->get_result()->fetch_all(MYSQLI_ASSOC);
+    $branchStatement->close();
+}
+
+$selectedBranch = null;
+foreach ($branches as $branch) {
+    if ($branch['name'] === $currentBranch) {
+        $selectedBranch = $branch;
+        break;
+    }
+}
+if ($selectedBranch === null) {
+    foreach ($branches as $branch) {
+        if ((int) $branch['id'] === (int) $user['branch_id']) {
+            $selectedBranch = $branch;
+            break;
+        }
+    }
+}
+if ($selectedBranch === null) {
+    http_response_code(403);
+    exit('No accessible active branch is assigned to this user.');
+}
+
+$branchId = (int) $selectedBranch['id'];
+$currentBranch = (string) $selectedBranch['name'];
+ErpAuth::requirePermission($db, 'sales.create', $branchId);
+$canCreateCustomer = ErpAuth::hasPermission($db, (int) $user['id'], $branchId, 'customers.create');
+
+$productStatement = $db->prepare(
+    "SELECT p.id, p.name, c.name AS category, p.item_condition AS type, p.ram, p.storage, "
+    . "COALESCE(bp.retail_price_override, p.retail_price) AS retail_price, "
+    . "COALESCE(bp.wholesale_price_override, p.wholesale_price) AS wholesale_price, "
+    . "COALESCE((SELECT SUM(sb.qty_on_hand) FROM stock_balances sb "
+    . "WHERE sb.product_id = p.id AND sb.branch_id = ?), 0) AS stock_qty, "
+    . "p.last_cost AS last_price, u.name AS unit, NULL AS image_icon "
+    . "FROM products p JOIN categories c ON c.id = p.category_id "
+    . "JOIN units u ON u.id = p.unit_id "
+    . "LEFT JOIN branch_products bp ON bp.product_id = p.id AND bp.branch_id = ? "
+    . "WHERE p.status = 'active' AND p.product_kind = 'stock' "
+    . "AND NOT EXISTS (SELECT 1 FROM branch_products inactive_bp "
+    . "WHERE inactive_bp.product_id = p.id AND inactive_bp.branch_id = ? AND inactive_bp.is_active = 0) "
+    . "ORDER BY c.name ASC, p.name ASC"
+);
+$productStatement->bind_param('iii', $branchId, $branchId, $branchId);
+$productStatement->execute();
+$products = $productStatement->get_result()->fetch_all(MYSQLI_ASSOC);
+$productStatement->close();
+
+$customers = $db->query(
+    "SELECT id, name, phone, is_walk_in FROM customers "
+    . "WHERE status = 'active' AND deleted_at IS NULL ORDER BY id"
+)->fetch_all(MYSQLI_ASSOC);
+
 require_once __DIR__ . '/includes/sidebar.php';
-
-// Fetch all products (stock >= 0) — show everything so purchased items appear immediately
-$products = $pdo->query("SELECT * FROM products ORDER BY category ASC, name ASC")->fetchAll();
-
-// Fetch customers
-$customers = $pdo->query("SELECT * FROM customers ORDER BY id ASC")->fetchAll();
-
-// Fetch branches
-$branches = $pdo->query("SELECT * FROM branches ORDER BY id ASC")->fetchAll();
 ?>
 
 <!-- POS Terminal Container -->
@@ -158,16 +222,18 @@ $branches = $pdo->query("SELECT * FROM branches ORDER BY id ASC")->fetchAll();
                             </span>
                         </div>
                         <div class="flex items-center gap-1">
-                            <select id="pos-customer" onchange="onCustomerChange(this)" class="flex-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-[#c00000]">
+                            <select id="pos-customer" onchange="onCustomerChange(this)" class="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-[#c00000]">
                                 <?php foreach ($customers as $c): ?>
-                                    <option value="<?= htmlspecialchars($c['name']) ?>" data-phone="<?= htmlspecialchars($c['phone']) ?>">
-                                        <?= htmlspecialchars($c['name']) ?>
+                                    <option value="<?= htmlspecialchars($c['name']) ?>" data-phone="<?= htmlspecialchars($c['phone'] ?? '') ?>" data-walk-in="<?= (int) $c['is_walk_in'] ?>" <?= !empty($c['is_walk_in']) ? 'selected' : '' ?>>
+                                        <?= htmlspecialchars($c['name']) ?><?= !empty($c['phone']) ? ' - ' . htmlspecialchars($c['phone']) : '' ?>
                                     </option>
                                 <?php endforeach; ?>
                             </select>
-                            <a href="customers.php" class="w-8 h-8 rounded-xl bg-red-600 hover:bg-red-700 text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-xs transition-colors" title="Add Customer">
+                            <?php if ($canCreateCustomer): ?>
+                            <button type="button" onclick="openCustomerModal()" class="w-8 h-8 rounded-xl bg-red-600 hover:bg-red-700 text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-xs transition-colors" title="Add Customer" aria-label="Add customer">
                                 +
-                            </a>
+                            </button>
+                            <?php endif; ?>
                         </div>
                     </div>
 
@@ -176,7 +242,7 @@ $branches = $pdo->query("SELECT * FROM branches ORDER BY id ASC")->fetchAll();
                         <label class="block text-[11px] font-bold text-slate-700 mb-1">Branch</label>
                         <select id="pos-branch" class="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-[#c00000]">
                             <?php foreach ($branches as $b): ?>
-                                <option value="<?= htmlspecialchars($b['name']) ?>" <?= $b['name'] === $currentBranch ? 'selected' : '' ?>>
+                                <option value="<?= htmlspecialchars($b['name']) ?>" data-branch-id="<?= (int) $b['id'] ?>" <?= $b['name'] === $currentBranch ? 'selected' : '' ?>>
                                     <?= htmlspecialchars($b['name']) ?>
                                 </option>
                             <?php endforeach; ?>
@@ -411,6 +477,39 @@ $branches = $pdo->query("SELECT * FROM branches ORDER BY id ASC")->fetchAll();
     </div>
 </div>
 
+<?php if ($canCreateCustomer): ?>
+<div id="customer-create-modal" class="fixed inset-0 z-[70] hidden items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs" onclick="if (event.target === this) closeCustomerModal()">
+    <div role="dialog" aria-modal="true" aria-labelledby="customer-create-title" class="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl overflow-hidden">
+        <div class="bg-[#c00000] text-white px-5 py-4 flex items-center justify-between">
+            <div>
+                <h2 id="customer-create-title" class="text-sm font-black">Create Customer</h2>
+                <p class="text-[11px] text-red-100">Add a customer without leaving this sale.</p>
+            </div>
+            <button type="button" onclick="closeCustomerModal()" class="p-1 rounded-lg text-white/80 hover:text-white hover:bg-white/10" aria-label="Close customer form">&times;</button>
+        </div>
+        <form id="customer-create-form" onsubmit="saveCustomer(event)" class="p-5 space-y-3">
+            <div id="customer-create-message" class="hidden rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700" role="alert"></div>
+            <div>
+                <label for="customer-create-name" class="block text-xs font-bold text-slate-700 mb-1">Customer Name <span class="text-red-500">*</span></label>
+                <input id="customer-create-name" name="name" type="text" maxlength="150" required autocomplete="name" class="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:border-[#c00000] outline-none" placeholder="Enter customer name">
+            </div>
+            <div>
+                <label for="customer-create-phone" class="block text-xs font-bold text-slate-700 mb-1">Phone Number</label>
+                <input id="customer-create-phone" name="phone" type="tel" maxlength="30" autocomplete="tel" class="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:border-[#c00000] outline-none" placeholder="e.g. 063XXXXXXX">
+            </div>
+            <div>
+                <label for="customer-create-address" class="block text-xs font-bold text-slate-700 mb-1">Address / Location</label>
+                <input id="customer-create-address" name="address" type="text" maxlength="255" autocomplete="street-address" class="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:border-[#c00000] outline-none" placeholder="Optional">
+            </div>
+            <div class="flex justify-end gap-2 pt-1">
+                <button type="button" onclick="closeCustomerModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 text-xs font-bold hover:bg-slate-50">Cancel</button>
+                <button id="customer-create-submit" type="submit" class="px-4 py-2 rounded-xl bg-[#c00000] hover:bg-red-700 text-white text-xs font-black">Save Customer</button>
+            </div>
+        </form>
+    </div>
+</div>
+<?php endif; ?>
+
 <!-- ═══════════════════════════════════════════════════════════════════════════
      PRINTABLE INVOICE TEMPLATE (Exact match to Sales / Amaani Receipt)
      ═══════════════════════════════════════════════════════════════════════════ -->
@@ -544,6 +643,45 @@ $branches = $pdo->query("SELECT * FROM branches ORDER BY id ASC")->fetchAll();
 </div>
 
 <style>
+.select2-container {
+    flex: 1 1 0%;
+    min-width: 0;
+    font-size: 0.75rem;
+}
+.select2-container--default .select2-selection--single {
+    height: 32px;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.75rem;
+    background: #f8fafc;
+}
+.select2-container--default .select2-selection--single .select2-selection__rendered {
+    color: #1e293b;
+    font-size: 0.75rem;
+    font-weight: 700;
+    line-height: 30px;
+    padding-left: 10px;
+    padding-right: 26px;
+}
+.select2-container--default .select2-selection--single .select2-selection__arrow {
+    height: 30px;
+    right: 5px;
+}
+.select2-dropdown {
+    border-color: #e2e8f0;
+    border-radius: 0.75rem;
+    overflow: hidden;
+}
+.select2-results__option {
+    font-size: 0.75rem;
+    padding: 8px 10px;
+}
+.select2-container--default .select2-results__option--highlighted[aria-selected] {
+    background: #c00000;
+}
+.select2-container--default.select2-container--focus .select2-selection--single {
+    border-color: #c00000;
+    outline: none;
+}
 @media print {
     body * {
         visibility: hidden !important;
@@ -565,7 +703,10 @@ $branches = $pdo->query("SELECT * FROM branches ORDER BY id ASC")->fetchAll();
 }
 </style>
 
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/select2@4.0.13/dist/js/select2.min.js"></script>
 <script>
+const saleCsrfToken = <?= json_encode($saleCsrfToken, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
 let cart = [];
 let pricingType = 'retail'; // 'retail' or 'wholesale'
 
@@ -636,11 +777,101 @@ function filterProducts() {
 
 function selectWalkInCustomer() {
     const select = document.getElementById('pos-customer');
-    for (let i = 0; i < select.options.length; i++) {
-        if (select.options[i].text.toLowerCase().includes('walk-in')) {
-            select.selectedIndex = i;
-            break;
+    const option = Array.from(select.options).find(item =>
+        item.dataset.walkIn === '1' || item.text.toLowerCase().includes('walk-in')
+    );
+    if (!option) return;
+    select.value = option.value;
+    if (window.jQuery && jQuery.fn.select2) {
+        jQuery(select).trigger('change');
+    } else {
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+}
+
+function onCustomerChange(select) {
+    const option = select.options[select.selectedIndex];
+    select.dataset.phone = option ? (option.dataset.phone || '') : '';
+}
+
+function openCustomerModal() {
+    const modal = document.getElementById('customer-create-modal');
+    const form = document.getElementById('customer-create-form');
+    const message = document.getElementById('customer-create-message');
+    if (!modal || !form) return;
+    form.reset();
+    message.textContent = '';
+    message.classList.add('hidden');
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+    document.getElementById('customer-create-name').focus();
+}
+
+function closeCustomerModal() {
+    const modal = document.getElementById('customer-create-modal');
+    if (!modal) return;
+    modal.classList.add('hidden');
+    modal.classList.remove('flex');
+}
+
+async function saveCustomer(event) {
+    event.preventDefault();
+    const form = document.getElementById('customer-create-form');
+    const message = document.getElementById('customer-create-message');
+    const submitButton = document.getElementById('customer-create-submit');
+    const branchOption = document.querySelector('#pos-branch option:checked');
+    const branchId = parseInt(branchOption?.dataset.branchId || '0', 10);
+    if (!branchId) {
+        message.textContent = 'Select an active branch before creating a customer.';
+        message.classList.remove('hidden');
+        return;
+    }
+
+    submitButton.disabled = true;
+    submitButton.textContent = 'Saving...';
+    message.textContent = '';
+    message.classList.add('hidden');
+    const formData = new FormData(form);
+
+    try {
+        const response = await fetch('api/create_customer.php', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                csrf_token: saleCsrfToken,
+                branch_id: branchId,
+                name: formData.get('name'),
+                phone: formData.get('phone'),
+                address: formData.get('address')
+            })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            throw new Error(data.error || 'The customer could not be saved.');
         }
+
+        const customer = data.customer;
+        const select = document.getElementById('pos-customer');
+        const displayName = customer.phone ? `${customer.name} - ${customer.phone}` : customer.name;
+        const option = new Option(displayName, customer.name, true, true);
+        option.dataset.phone = customer.phone || '';
+        select.add(option);
+        onCustomerChange(select);
+        if (window.jQuery && jQuery.fn.select2) {
+            jQuery(select).trigger('change');
+        } else {
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        closeCustomerModal();
+        if (typeof showToast === 'function') {
+            showToast('Customer Created', `${customer.name} is ready for this sale.`, 'success');
+        }
+    } catch (error) {
+        message.textContent = error.message || 'The customer could not be saved. Please try again.';
+        message.classList.remove('hidden');
+    } finally {
+        submitButton.disabled = false;
+        submitButton.textContent = 'Save Customer';
     }
 }
 
@@ -951,6 +1182,7 @@ function executeSale(autoPrint = false) {
     const savedCartCopy = JSON.parse(JSON.stringify(cart));
 
     const payload = {
+        csrf_token: saleCsrfToken,
         customer_name: customerName,
         phone: customerPhone,
         branch: branch,
@@ -1073,8 +1305,21 @@ function closeSuccessModal() {
 
 // Initial calculation & date sync
 document.addEventListener('DOMContentLoaded', () => {
+    const customerSelect = document.getElementById('pos-customer');
+    if (window.jQuery && jQuery.fn.select2) {
+        jQuery(customerSelect).select2({
+            width: '100%',
+            minimumResultsForSearch: 0,
+            placeholder: 'Search by customer name or phone'
+        });
+    }
+    onCustomerChange(customerSelect);
     updateSummaryReturnDate();
     calculateTotals();
+});
+
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeCustomerModal();
 });
 </script>
 

@@ -1,9 +1,19 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
+$pdo = getDB();
+$currentBranch = isset($_GET['branch']) && is_string($_GET['branch'])
+    ? $_GET['branch']
+    : 'Boorama Branch';
 
 $successMsg = '';
 $errorMsg = '';
+if (isset($_SESSION['purchase_return_success']) && is_string($_SESSION['purchase_return_success'])) {
+    $successMsg = $_SESSION['purchase_return_success'];
+    unset($_SESSION['purchase_return_success']);
+}
 
 // Preset parameters if coming from purchase_items or purchases_list
 $presetProduct = trim($_GET['product'] ?? '');
@@ -11,63 +21,122 @@ $presetSupplier = trim($_GET['supplier'] ?? '');
 $presetCost = floatval($_GET['cost'] ?? 0);
 $presetPurchaseId = intval($_GET['purchase_id'] ?? 0);
 
+$purchaseBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+$isAllBranches = !empty($_SESSION['user']['is_super_admin']) && $currentBranch === 'All Branches';
+if (!$isAllBranches && $currentBranch !== '') {
+    $branchQuery = $pdo->prepare("SELECT id FROM branches WHERE name = ? AND status = 'active' LIMIT 1");
+    $branchQuery->execute([$currentBranch]);
+    $selectedBranchId = $branchQuery->fetchColumn();
+    if ($selectedBranchId !== false) {
+        $purchaseBranchId = (int) $selectedBranchId;
+    }
+}
+$branchSelectionAllowed = $isAllBranches
+    || ErpAuth::canAccessBranch(
+        erp_db(),
+        (int) ($_SESSION['user']['id'] ?? 0),
+        $purchaseBranchId
+    );
+if (!$isAllBranches && !$branchSelectionAllowed) {
+    $purchaseBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+    $errorMsg = 'You do not have access to the selected branch.';
+}
+
 // Handle Submit Return
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'save_return') {
-    $supplier = trim($_POST['supplier'] ?? 'STORE INVENTORY');
-    $returnDate = $_POST['return_date'] ?? date('Y-m-d');
-    $method = trim($_POST['refund_method'] ?? 'Deduct Balance');
-    $reason = trim($_POST['reason'] ?? '');
-    $itemsJson = $_POST['return_items_json'] ?? '[]';
-    $items = json_decode($itemsJson, true);
-
-    if (empty($items)) {
-        $errorMsg = "Please add at least one item to return.";
-    } else {
-        try {
-            $pdo->beginTransaction();
-            $stmt = $pdo->prepare("INSERT INTO purchase_returns (return_no, purchase_id, return_date, supplier, product_name, return_qty, unit_cost, total_amount, refund_method, reason, recorded_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Ridwaan')");
-            $stmtReduceStock = $pdo->prepare("UPDATE products SET stock_qty = GREATEST(0, stock_qty - ?) WHERE name = ?");
-
-            $returnBatch = 'PR-' . date('Ymd') . '-' . str_pad(rand(1, 999), 3, '0', STR_PAD_LEFT);
-            $totalCount = 0;
-
-            foreach ($items as $it) {
-                $pName = trim($it['name'] ?? '');
-                $qty = intval($it['qty'] ?? 1);
-                $cost = floatval($it['cost'] ?? 0);
-                $total = $qty * $cost;
-
-                $stmt->execute([$returnBatch, $presetPurchaseId ?: null, $returnDate, $supplier, $pName, $qty, $cost, $total, $method, $reason]);
-                $stmtReduceStock->execute([$qty, $pName]);
-                $totalCount++;
-            }
-
-            $pdo->commit();
-            $successMsg = "Purchase Return $returnBatch created successfully with $totalCount items!";
-        } catch (Exception $e) {
-            $pdo->rollBack();
-            $errorMsg = "Error saving return: " . $e->getMessage();
+    try {
+        ErpSecurity::assertSameOrigin();
+        $userId = (int) ($_SESSION['user']['id'] ?? 0);
+        $authDb = erp_db();
+        if (
+            $isAllBranches
+            || !$branchSelectionAllowed
+            || $purchaseBranchId <= 0
+            || !ErpAuth::canAccessBranch($authDb, $userId, $purchaseBranchId)
+            || !ErpAuth::hasPermission($authDb, $userId, $purchaseBranchId, 'purchase_returns.create')
+            || !ErpAuth::hasPermission($authDb, $userId, $purchaseBranchId, 'purchase_returns.approve')
+        ) {
+            http_response_code(403);
+            throw new InvalidArgumentException(
+                'You must have create and approve access for a specific branch to post a purchase return.'
+            );
         }
+
+        require_once __DIR__ . '/backend/PurchaseReturnService.php';
+        $postInput = $_POST;
+        $postInput['purchase_id'] = $presetPurchaseId;
+        $result = PurchaseReturnService::create($pdo, $userId, $purchaseBranchId, $postInput);
+        $successMsg = 'Purchase return ' . $result['return_no'] . ' posted successfully for $'
+            . number_format((float) $result['total_amount'], 2) . '.';
+        $_SESSION['purchase_return_success'] = $successMsg;
+        $redirectUrl = 'create_purchase_return.php?' . http_build_query([
+            'branch' => $currentBranch,
+            'purchase_id' => $presetPurchaseId,
+        ]);
+        header('Location: ' . $redirectUrl, true, 303);
+        exit;
+    } catch (InvalidArgumentException $exception) {
+        $errorMsg = $exception->getMessage();
+    } catch (Throwable $exception) {
+        error_log('Purchase return posting failed: ' . $exception->getMessage());
+        $errorMsg = 'The purchase return could not be posted. No stock or account changes were committed.';
     }
 }
 
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
+
 // Fetch existing products and suppliers
-$products = $pdo->query("SELECT name, stock_qty, unit, last_price, wholesale_price FROM products ORDER BY name ASC")->fetchAll();
-$purchases = $pdo->query("SELECT id, purchase_no, supplier_name, purchase_date, net_price FROM purchases ORDER BY id DESC LIMIT 20")->fetchAll();
-$suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNION SELECT DISTINCT supplier as s FROM purchase_items WHERE supplier IS NOT NULL AND supplier != ''")->fetchAll(PDO::FETCH_COLUMN);
+$productSql = 'SELECT p.id, p.name, COALESCE(NULLIF(u.code, \'\'), u.name, \'Pcs\') AS unit, '
+    . 'COALESCE(SUM(sb.qty_on_hand), 0) AS stock_qty, p.last_cost AS last_price, p.wholesale_price '
+    . 'FROM products p '
+    . 'JOIN branch_products bp ON bp.product_id = p.id AND bp.is_active = 1 '
+    . 'LEFT JOIN stock_balances sb ON sb.product_id = p.id AND sb.branch_id = bp.branch_id '
+    . 'LEFT JOIN units u ON u.id = p.unit_id '
+    . "WHERE p.status = 'active' AND p.product_kind = 'stock'";
+$productParams = [];
+if (!$isAllBranches) {
+    $productSql .= ' AND bp.branch_id = ?';
+    $productParams[] = $purchaseBranchId;
+}
+$productSql .= ' GROUP BY p.id, p.name, u.code, u.name, p.last_cost, p.wholesale_price ORDER BY p.name ASC';
+$productQuery = $pdo->prepare($productSql);
+$productQuery->execute($productParams);
+$products = $productQuery->fetchAll(PDO::FETCH_ASSOC);
+
+$purchaseSql = 'SELECT p.id, p.purchase_no, s.name AS supplier_name, p.purchase_date, '
+    . 'p.net_total AS net_price FROM purchases p '
+    . 'JOIN suppliers s ON s.id = p.supplier_id '
+    . "WHERE p.status = 'received'";
+$purchaseParams = [];
+if (!$isAllBranches) {
+    $purchaseSql .= ' AND p.branch_id = ?';
+    $purchaseParams[] = $purchaseBranchId;
+}
+$purchaseSql .= ' ORDER BY p.id DESC LIMIT 20';
+$purchaseQuery = $pdo->prepare($purchaseSql);
+$purchaseQuery->execute($purchaseParams);
+$purchases = $purchaseQuery->fetchAll(PDO::FETCH_ASSOC);
+
+$suppliers = $pdo->query(
+    "SELECT DISTINCT name FROM suppliers WHERE status = 'active' AND deleted_at IS NULL ORDER BY name"
+)->fetchAll(PDO::FETCH_COLUMN);
 ?>
 
 <main class="space-y-4 animate-fade-in">
     <!-- Header (Image 7) -->
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
+    <div
+        class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
         <div>
             <h1 class="text-xl font-black text-slate-900 tracking-tight flex items-center gap-2">
                 <i data-lucide="rotate-ccw" class="w-5 h-5 text-red-600"></i>
                 <span>Create Purchase Return</span>
             </h1>
-            <p class="text-xs text-slate-400 font-medium">Return one or multiple purchased items back to the supplier and reconcile stock and accounts.</p>
+            <p class="text-xs text-slate-400 font-medium">Return one or multiple purchased items back to the supplier
+                and reconcile stock and accounts.</p>
         </div>
-        <a href="purchase_returns.php" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs transition-colors">
+        <a href="purchase_returns.php"
+            class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs transition-colors">
             <i data-lucide="arrow-left" class="w-3.5 h-3.5"></i>
             <span>Back to Returns List</span>
         </a>
@@ -75,20 +144,23 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
 
     <!-- Feedback Alerts -->
     <?php if ($successMsg): ?>
-        <div class="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-between shadow-xs">
-            <span class="flex items-center gap-2">
-                <i data-lucide="check-circle" class="w-4 h-4 text-emerald-600"></i>
-                <?= htmlspecialchars($successMsg) ?>
-            </span>
-            <a href="purchase_returns.php" class="underline hover:text-emerald-950 font-extrabold">View In Returns Log &rarr;</a>
-        </div>
+    <div
+        class="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-between shadow-xs">
+        <span class="flex items-center gap-2">
+            <i data-lucide="check-circle" class="w-4 h-4 text-emerald-600"></i>
+            <?= htmlspecialchars($successMsg) ?>
+        </span>
+        <a href="purchase_returns.php" class="underline hover:text-emerald-950 font-extrabold">View In Returns Log
+            &rarr;</a>
+    </div>
     <?php endif; ?>
 
     <?php if ($errorMsg): ?>
-        <div class="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-900 text-xs font-bold flex items-center gap-2 shadow-xs">
-            <i data-lucide="alert-circle" class="w-4 h-4 text-red-600"></i>
-            <?= htmlspecialchars($errorMsg) ?>
-        </div>
+    <div
+        class="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-900 text-xs font-bold flex items-center gap-2 shadow-xs">
+        <i data-lucide="alert-circle" class="w-4 h-4 text-red-600"></i>
+        <?= htmlspecialchars($errorMsg) ?>
+    </div>
     <?php endif; ?>
 
     <!-- Step 1: Return Details & Supplier Selection (Image 7) -->
@@ -104,13 +176,16 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
             <!-- Select Purchase Invoice -->
             <div>
-                <label class="block font-bold text-slate-700 mb-1">Select Purchase Invoice (Optional) <span class="text-slate-400 font-normal">(Auto-loads items)</span></label>
-                <select id="sel-invoice" onchange="autoLoadInvoice(this.value)" class="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium outline-none bg-white focus:border-red-600">
+                <label class="block font-bold text-slate-700 mb-1">Select Purchase Invoice (Optional) <span
+                        class="text-slate-400 font-normal">(Auto-loads items)</span></label>
+                <select id="sel-invoice" onchange="autoLoadInvoice(this.value)"
+                    class="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium outline-none bg-white focus:border-red-600">
                     <option value="">-- Manual / Direct Product Selection --</option>
                     <?php foreach ($purchases as $pur): ?>
-                        <option value="<?= $pur['id'] ?>" <?= $presetPurchaseId == $pur['id'] ? 'selected' : '' ?>>
-                            <?= htmlspecialchars($pur['purchase_no']) ?> - <?= htmlspecialchars($pur['supplier_name']) ?> ($<?= number_format($pur['net_price'], 2) ?>)
-                        </option>
+                    <option value="<?= $pur['id'] ?>" <?= $presetPurchaseId == $pur['id'] ? 'selected' : '' ?>>
+                        <?= htmlspecialchars($pur['purchase_no']) ?> - <?= htmlspecialchars($pur['supplier_name']) ?>
+                        ($<?= number_format($pur['net_price'], 2) ?>)
+                    </option>
                     <?php endforeach; ?>
                 </select>
             </div>
@@ -118,32 +193,42 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
             <!-- Supplier -->
             <div>
                 <label class="block font-bold text-slate-700 mb-1">Supplier <span class="text-red-500">*</span></label>
-                <select id="sel-supplier" class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-800 outline-none bg-white focus:border-red-600">
-                    <option value="STORE INVENTORY" <?= $presetSupplier === 'STORE INVENTORY' ? 'selected' : '' ?>>STORE INVENTORY</option>
-                    <option value="INVENTORY STORE" <?= $presetSupplier === 'INVENTORY STORE' ? 'selected' : '' ?>>INVENTORY STORE</option>
-                    <option value="Apple Direct" <?= $presetSupplier === 'Apple Direct' ? 'selected' : '' ?>>Apple Direct</option>
+                <select id="sel-supplier"
+                    class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-800 outline-none bg-white focus:border-red-600">
+                    <option value="STORE INVENTORY" <?= $presetSupplier === 'STORE INVENTORY' ? 'selected' : '' ?>>STORE
+                        INVENTORY</option>
+                    <option value="INVENTORY STORE" <?= $presetSupplier === 'INVENTORY STORE' ? 'selected' : '' ?>>
+                        INVENTORY STORE</option>
+                    <option value="Apple Direct" <?= $presetSupplier === 'Apple Direct' ? 'selected' : '' ?>>Apple
+                        Direct</option>
                     <option value="Test" <?= $presetSupplier === 'Test' ? 'selected' : '' ?>>Test</option>
                     <?php foreach ($suppliers as $sp): ?>
-                        <?php if (!in_array($sp, ['STORE INVENTORY', 'INVENTORY STORE', 'Apple Direct', 'Test'])): ?>
-                            <option value="<?= htmlspecialchars($sp) ?>" <?= $presetSupplier === $sp ? 'selected' : '' ?>><?= htmlspecialchars($sp) ?></option>
-                        <?php endif; ?>
+                    <?php if (!in_array($sp, ['STORE INVENTORY', 'INVENTORY STORE', 'Apple Direct', 'Test'])): ?>
+                    <option value="<?= htmlspecialchars($sp) ?>" <?= $presetSupplier === $sp ? 'selected' : '' ?>>
+                        <?= htmlspecialchars($sp) ?></option>
+                    <?php endif; ?>
                     <?php endforeach; ?>
                 </select>
             </div>
 
             <!-- Return Date -->
             <div>
-                <label class="block font-bold text-slate-700 mb-1">Return Date <span class="text-red-500">*</span></label>
-                <input type="date" id="sel-date" value="<?= date('Y-m-d') ?>" class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-800 outline-none focus:border-red-600">
+                <label class="block font-bold text-slate-700 mb-1">Return Date <span
+                        class="text-red-500">*</span></label>
+                <input type="date" id="sel-date" value="<?= date('Y-m-d') ?>"
+                    class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-800 outline-none focus:border-red-600">
             </div>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <!-- Refund / Reconciliation Method -->
             <div>
-                <label class="block font-bold text-slate-700 mb-1">Refund / Reconciliation Method <span class="text-red-500">*</span></label>
-                <select id="sel-method" class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-700 outline-none bg-white focus:border-red-600">
-                    <option value="Deduct from Supplier Balance (Reduce Payable)">Deduct from Supplier Balance (Reduce Payable)</option>
+                <label class="block font-bold text-slate-700 mb-1">Refund / Reconciliation Method <span
+                        class="text-red-500">*</span></label>
+                <select id="sel-method"
+                    class="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-700 outline-none bg-white focus:border-red-600">
+                    <option value="Deduct from Supplier Balance (Reduce Payable)">Deduct from Supplier Balance (Reduce
+                        Payable)</option>
                     <option value="Cash Refund">Cash Refund</option>
                     <option value="Credit Note / Account Balance">Credit Note / Account Balance</option>
                 </select>
@@ -152,7 +237,9 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
             <!-- Reason / Notes -->
             <div>
                 <label class="block font-bold text-slate-700 mb-1">Reason / Notes for Return</label>
-                <input type="text" id="sel-reason" placeholder="e.g. Defective items, Wrong model delivered, Expired, Damaged shipment..." class="w-full px-3.5 py-2 rounded-xl border border-slate-200 font-medium outline-none focus:border-red-600">
+                <input type="text" id="sel-reason"
+                    placeholder="e.g. Defective items, Wrong model delivered, Expired, Damaged shipment..."
+                    class="w-full px-3.5 py-2 rounded-xl border border-slate-200 font-medium outline-none focus:border-red-600">
             </div>
         </div>
     </div>
@@ -167,7 +254,8 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
                 </h3>
                 <p class="text-[11px] text-slate-400">Specify the quantity to return for one item or multiple items.</p>
             </div>
-            <button type="button" onclick="focusQuickSelect()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-600 text-emerald-700 hover:bg-emerald-50 text-xs font-bold transition-colors cursor-pointer self-start sm:self-auto">
+            <button type="button" onclick="focusQuickSelect()"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-600 text-emerald-700 hover:bg-emerald-50 text-xs font-bold transition-colors cursor-pointer self-start sm:self-auto">
                 <i data-lucide="plus" class="w-3.5 h-3.5"></i>
                 <span>Add Product Line</span>
             </button>
@@ -176,16 +264,23 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
         <!-- Quick Select Box -->
         <div class="flex flex-col sm:flex-row items-center gap-2">
             <div class="relative flex-1 w-full">
-                <select id="quick-product-select" class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none bg-white focus:border-red-600 cursor-pointer">
+                <select id="quick-product-select"
+                    class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none bg-white focus:border-red-600 cursor-pointer">
                     <option value="">-- Quick Select a Product to Add --</option>
                     <?php foreach ($products as $pr): ?>
-                        <option value="<?= htmlspecialchars($pr['name']) ?>" data-stock="<?= $pr['stock_qty'] ?>" data-unit="<?= htmlspecialchars($pr['unit'] ?: 'Pcs') ?>" data-cost="<?= $pr['last_price'] ?: $pr['wholesale_price'] ?>" <?= ($presetProduct === $pr['name']) ? 'selected' : '' ?>>
-                            <?= htmlspecialchars($pr['name']) ?> (Stock: <?= $pr['stock_qty'] ?> <?= htmlspecialchars($pr['unit'] ?: 'Pcs') ?>, Cost: $<?= number_format($pr['last_price'] ?: $pr['wholesale_price'], 2) ?>)
-                        </option>
+                    <option value="<?= htmlspecialchars($pr['name']) ?>" data-stock="<?= $pr['stock_qty'] ?>"
+                        data-unit="<?= htmlspecialchars($pr['unit'] ?: 'Pcs') ?>"
+                        data-cost="<?= $pr['last_price'] ?: $pr['wholesale_price'] ?>"
+                        <?= ($presetProduct === $pr['name']) ? 'selected' : '' ?>>
+                        <?= htmlspecialchars($pr['name']) ?> (Stock: <?= $pr['stock_qty'] ?>
+                        <?= htmlspecialchars($pr['unit'] ?: 'Pcs') ?>, Cost:
+                        $<?= number_format($pr['last_price'] ?: $pr['wholesale_price'], 2) ?>)
+                    </option>
                     <?php endforeach; ?>
                 </select>
             </div>
-            <button type="button" onclick="addSelectedProductToReturn()" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs shadow-md transition-all active:scale-95 cursor-pointer shrink-0">
+            <button type="button" onclick="addSelectedProductToReturn()"
+                class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs shadow-md transition-all active:scale-95 cursor-pointer shrink-0">
                 <i data-lucide="plus-circle" class="w-4 h-4"></i>
                 <span>+ Add to Return Table</span>
             </button>
@@ -211,30 +306,36 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
                         <!-- Populated by JS -->
                     </tbody>
                 </table>
-                <div id="return-empty-row" class="py-10 flex flex-col items-center justify-center text-center p-4 text-slate-400">
+                <div id="return-empty-row"
+                    class="py-10 flex flex-col items-center justify-center text-center p-4 text-slate-400">
                     <i data-lucide="shopping-bag" class="w-8 h-8 text-slate-300 mb-2"></i>
-                    <p class="text-xs font-medium">Select a Purchase Invoice above or <strong>Quick Select a Product</strong> to add items to return.</p>
+                    <p class="text-xs font-medium">Select a Purchase Invoice above or <strong>Quick Select a
+                            Product</strong> to add items to return.</p>
                 </div>
             </div>
         </div>
 
         <!-- Summary Calculation Box (Image 7) -->
-        <div class="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div
+            class="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-4">
             <div class="text-xs text-slate-500 font-medium space-y-1">
                 <p>Reconciliation: <strong class="text-slate-700">Will adjust supplier balance / inventory</strong></p>
             </div>
             <div class="text-right space-y-1">
                 <div class="text-xs text-slate-600 font-medium">
-                    Total Items Returned: <strong id="lbl-total-items" class="text-slate-900 font-mono text-sm">0.00</strong>
+                    Total Items Returned: <strong id="lbl-total-items"
+                        class="text-slate-900 font-mono text-sm">0.00</strong>
                 </div>
                 <div class="text-xs text-slate-600 font-medium">
-                    Total Return Value: <strong id="lbl-total-value" class="text-emerald-600 font-mono text-base font-black">$0.00</strong>
+                    Total Return Value: <strong id="lbl-total-value"
+                        class="text-emerald-600 font-mono text-base font-black">$0.00</strong>
                 </div>
             </div>
         </div>
 
         <!-- Form Submission Bar (Image 7) -->
-        <form method="POST" id="return-submit-form" onsubmit="prepareAndSubmitReturn(event)" class="pt-3 flex items-center justify-end gap-3 border-t border-slate-100">
+        <form method="POST" id="return-submit-form" onsubmit="prepareAndSubmitReturn(event)"
+            class="pt-3 flex items-center justify-end gap-3 border-t border-slate-100">
             <input type="hidden" name="action" value="save_return">
             <input type="hidden" name="supplier" id="f-return-supplier">
             <input type="hidden" name="return_date" id="f-return-date">
@@ -242,10 +343,12 @@ $suppliers = $pdo->query("SELECT DISTINCT supplier_name as s FROM purchases UNIO
             <input type="hidden" name="reason" id="f-return-reason">
             <input type="hidden" name="return_items_json" id="f-return-items-json">
 
-            <a href="purchase_returns.php" class="px-5 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-700 font-bold text-xs transition-colors">
+            <a href="purchase_returns.php"
+                class="px-5 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-700 font-bold text-xs transition-colors">
                 Cancel
             </a>
-            <button type="submit" class="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer">
+            <button type="submit"
+                class="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer">
                 <i data-lucide="check" class="w-4 h-4"></i>
                 <span>Submit Purchase Return</span>
             </button>
@@ -371,9 +474,14 @@ function renderReturnTable() {
 function autoLoadInvoice(invoiceId) {
     if (!invoiceId) return;
     // Auto-load sample items for invoice
-    returnItems = [
-        { id: Date.now() + 1, name: 'Iphone 16 pro max', unit: 'Pcs', stock: 12, cost: 1000.00, qty: 1 }
-    ];
+    returnItems = [{
+        id: Date.now() + 1,
+        name: 'Iphone 16 pro max',
+        unit: 'Pcs',
+        stock: 12,
+        cost: 1000.00,
+        qty: 1
+    }];
     renderReturnTable();
     showToast('Invoice Loaded', 'Items loaded from selected purchase invoice', 'info');
 }
@@ -395,7 +503,8 @@ function prepareAndSubmitReturn(e) {
 
 function escapeHtml(text) {
     if (!text) return '';
-    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g,
+        "&#039;");
 }
 </script>
 

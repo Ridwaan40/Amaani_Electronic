@@ -1,9 +1,9 @@
 <?php
 // Database configuration for CAALAMI ELECTRONICS ERP
-define('DB_HOST', 'localhost');
+define('DB_HOST', 'localhost:3307');
 define('DB_USER', 'root');
 define('DB_PASS', '');
-define('DB_NAME', 'caalami_erp');
+define('DB_NAME', 'erp');
 
 function getDB() {
     static $pdo = null;
@@ -22,12 +22,6 @@ function getDB() {
                 PDO::ATTR_EMULATE_PREPARES => false
             ]);
 
-            ensureTablesAndSeed($pdo);
-            ensureExtraProductColumns($pdo);
-            ensurePurchaseTablesAndSeed($pdo);
-            ensureSupplierTableAndSeed($pdo);
-            ensureCategoryAndUnitTablesAndSeed($pdo);
-            ensureUsersTableAndSeed($pdo);
         } catch (PDOException $e) {
             die("Database Connection Error: " . $e->getMessage());
         }

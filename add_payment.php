@@ -13,10 +13,67 @@ function safeRedirect($url) {
     }
 }
 
-$errorMsg = '';
-$allCustomers = $pdo->query("SELECT id, name, phone, balance, address FROM customers ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+function paymentAmountCents($value, $fieldLabel) {
+    $value = trim((string) $value);
+    if (!preg_match('/^\d{1,12}(?:\.\d{1,2})?$/D', $value)) {
+        throw new InvalidArgumentException($fieldLabel . ' must be a non-negative amount with up to two decimals.');
+    }
 
-$prefillCustId = intval($_GET['customer_id'] ?? 0);
+    [$whole, $fraction] = array_pad(explode('.', $value, 2), 2, '0');
+    return ((int) $whole * 100) + (int) str_pad($fraction, 2, '0');
+}
+
+function paymentDecimal(int $cents): string {
+    return number_format($cents / 100, 2, '.', '');
+}
+
+function nextDocumentNumber(
+    PDO $pdo,
+    int $branchId,
+    string $documentType,
+    string $prefix,
+    string $branchCode,
+    string $period
+): string {
+    $insert = $pdo->prepare(
+        'INSERT INTO document_sequences (branch_id, doc_type, period_key, last_number) '
+        . 'VALUES (?, ?, ?, 0) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)'
+    );
+    $insert->execute([$branchId, $documentType, $period]);
+
+    $select = $pdo->prepare(
+        "SELECT id, last_number FROM document_sequences "
+        . "WHERE branch_id = ? AND doc_type = ? AND period_key = ? FOR UPDATE"
+    );
+    $select->execute([$branchId, $documentType, $period]);
+    $sequence = $select->fetch(PDO::FETCH_ASSOC);
+    if (!$sequence) {
+        throw new RuntimeException('Unable to allocate a customer payment number.');
+    }
+
+    $next = (int) $sequence['last_number'] + 1;
+    $update = $pdo->prepare('UPDATE document_sequences SET last_number = ? WHERE id = ?');
+    $update->execute([$next, (int) $sequence['id']]);
+
+    return $prefix . '-' . strtoupper($branchCode) . '-' . $period . '-' . str_pad((string) $next, 6, '0', STR_PAD_LEFT);
+}
+
+function customerPaymentUuid(): string {
+    $bytes = random_bytes(16);
+    $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+    $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+    $hex = bin2hex($bytes);
+    return substr($hex, 0, 8) . '-' . substr($hex, 8, 4) . '-' . substr($hex, 12, 4)
+        . '-' . substr($hex, 16, 4) . '-' . substr($hex, 20, 12);
+}
+
+$errorMsg = '';
+$allCustomers = $pdo->query(
+    "SELECT id, name, phone, current_balance AS balance, address "
+    . "FROM customers WHERE deleted_at IS NULL ORDER BY name ASC"
+)->fetchAll(PDO::FETCH_ASSOC);
+
+$prefillCustId = intval($_GET['customer_id'] ?? $_POST['customer_id'] ?? 0);
 $prefillCust = null;
 if ($prefillCustId > 0) {
     foreach ($allCustomers as $c) {
@@ -26,99 +83,303 @@ if ($prefillCustId > 0) {
         }
     }
 }
+$formCustomerPhone = trim($_POST['customer_phone'] ?? ($prefillCust['phone'] ?? ''));
+$formDiscount = $_POST['discount'] ?? '0';
+$formPaidAmount = $_POST['paid_amount'] ?? '0.00';
+$formPaymentDate = $_POST['payment_date'] ?? date('Y-m-d');
+$formPaymentMethod = $_POST['payment_method'] ?? 'Zaad Services';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
     $customerId = intval($_POST['customer_id'] ?? 0);
     $customerName = trim($_POST['customer_name'] ?? '');
-    $customerPhone = trim($_POST['customer_phone'] ?? '');
-    $transType = trim($_POST['transaction_type'] ?? 'Return Credits');
-    $previousBalance = floatval($_POST['previous_balance'] ?? 0);
-    $discount = floatval($_POST['discount'] ?? 0);
-    $paidAmount = floatval($_POST['paid_amount'] ?? 0);
-    $remainingBalance = floatval($_POST['remaining_balance'] ?? 0);
+    $discountInput = $_POST['discount'] ?? '0';
+    $paidInput = $_POST['paid_amount'] ?? '0';
     $payDate = trim($_POST['payment_date'] ?? date('Y-m-d'));
     $payMethod = trim($_POST['payment_method'] ?? 'Zaad Services');
-    $department = $currentBranch !== 'All Branches' ? $currentBranch : 'Boorama Branch';
-    $createdUser = $_SESSION['user']['name'] ?? 'Ridwaan';
+    $branchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+    $userId = (int) ($_SESSION['user']['id'] ?? 0);
+    $methodCodes = [
+        'Zaad Services' => 'zaad',
+        'Cash On Hand' => 'cash',
+        'E-Dahab' => 'edahab',
+        'EVC Plus' => 'evc',
+        'Bank Transfer' => 'bank',
+    ];
 
-    // If customer selected from list
-    if ($customerId > 0) {
-        $cStmt = $pdo->prepare("SELECT name, phone, balance FROM customers WHERE id = ?");
-        $cStmt->execute([$customerId]);
-        $cRow = $cStmt->fetch(PDO::FETCH_ASSOC);
-        if ($cRow) {
-            $customerName = $cRow['name'];
-            if (empty($customerPhone)) $customerPhone = $cRow['phone'];
-            $previousBalance = floatval($cRow['balance']);
-        }
-    }
-
-    if (empty($customerName)) {
-        $errorMsg = 'Fadlan dooro ama qor macmiilka (Customer Name is required).';
-    } elseif ($paidAmount <= 0 && $discount <= 0) {
-        $errorMsg = 'Fadlan geli lacagta la bixiyay (Paid Amount must be greater than 0).';
-    } else {
-        $calculatedRem = max(0, $previousBalance - ($paidAmount + $discount));
-        if ($remainingBalance < 0) $remainingBalance = $calculatedRem;
-
-        // Generate Invoice/Receipt Number e.g. REC-360
-        $nextId = $pdo->query("SELECT IFNULL(MAX(id), 0) + 1 FROM payments")->fetchColumn();
-        $invoiceNum = 'REC-' . (350 + $nextId);
-
-        // Insert into payments
-        $insert = $pdo->prepare("
-            INSERT INTO payments 
-            (customer_name, customer_phone, transaction_type, previous_balance, discount, amount, remaining_balance, payment_method, department, created_user, paid_at, invoice_number)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ");
-        $paidTimestamp = $payDate . ' ' . date('H:i:s');
-        $insert->execute([
-            $customerName,
-            $customerPhone,
-            $transType,
-            $previousBalance,
-            $discount,
-            $paidAmount,
-            $calculatedRem,
-            $payMethod,
-            $department,
-            $createdUser,
-            $paidTimestamp,
-            $invoiceNum
-        ]);
-
-        // Update customer's balance in customers table
-        if ($customerId > 0) {
-            $updCust = $pdo->prepare("UPDATE customers SET balance = ? WHERE id = ?");
-            $updCust->execute([$calculatedRem, $customerId]);
-        } else {
-            $updCust = $pdo->prepare("UPDATE customers SET balance = ? WHERE name = ?");
-            $updCust->execute([$calculatedRem, $customerName]);
-        }
-
-        // Also settle any unpaid repair jobs for this customer (oldest first)
-        $toApply = $paidAmount + $discount;
-        if ($toApply > 0) {
-            if ($customerId > 0) {
-                $rStmt = $pdo->prepare("SELECT id, total_amount, paid_amount FROM repair_jobs WHERE (customer_id = ? OR customer_name = ?) AND paid_amount < total_amount ORDER BY id ASC");
-                $rStmt->execute([$customerId, $customerName]);
-            } else {
-                $rStmt = $pdo->prepare("SELECT id, total_amount, paid_amount FROM repair_jobs WHERE customer_name = ? AND paid_amount < total_amount ORDER BY id ASC");
-                $rStmt->execute([$customerName]);
-            }
-            $updRep = $pdo->prepare("UPDATE repair_jobs SET paid_amount = paid_amount + ? WHERE id = ?");
-            foreach ($rStmt->fetchAll(PDO::FETCH_ASSOC) as $rj) {
-                if ($toApply <= 0) break;
-                $rjDue = max(0, floatval($rj['total_amount']) - floatval($rj['paid_amount']));
-                $payHere = min($toApply, $rjDue);
-                if ($payHere > 0) {
-                    $updRep->execute([$payHere, $rj['id']]);
-                    $toApply -= $payHere;
+    if ($customerId <= 0 && $customerName !== '') {
+        $customerMatch = $pdo->prepare(
+            "SELECT id FROM customers WHERE name = ? AND deleted_at IS NULL ORDER BY id LIMIT 2"
+        );
+        $customerMatch->execute([$customerName]);
+        $matchingCustomers = $customerMatch->fetchAll(PDO::FETCH_COLUMN);
+        if (count($matchingCustomers) === 1) {
+            $customerId = (int) $matchingCustomers[0];
+            foreach ($allCustomers as $matchedCustomer) {
+                if ((int) $matchedCustomer['id'] === $customerId) {
+                    $prefillCust = $matchedCustomer;
+                    $formCustomerPhone = (string) ($matchedCustomer['phone'] ?? '');
+                    break;
                 }
             }
         }
+    }
 
-        safeRedirect("payments.php?success=1");
+    if ($customerId <= 0 || $customerName === '') {
+        $errorMsg = 'Fadlan dooro ama qor macmiilka (Customer Name is required).';
+    } elseif ($branchId <= 0 || $userId <= 0) {
+        $errorMsg = 'Xogta laanta ama isticmaalaha ayaa maqan (Missing branch or user session).';
+    } elseif (!isset($methodCodes[$payMethod])) {
+        $errorMsg = 'Habka lacag-bixinta lama aqoonsan (Select a valid payment method).';
+    } elseif ($payDate === '') {
+        $errorMsg = 'Fadlan dooro taariikh sax ah (Payment date is required).';
+    } else {
+        $paymentDate = DateTimeImmutable::createFromFormat('!Y-m-d', $payDate);
+        $dateErrors = DateTimeImmutable::getLastErrors();
+        if (
+            !$paymentDate
+            || ($dateErrors !== false && ($dateErrors['warning_count'] > 0 || $dateErrors['error_count'] > 0))
+            || $paymentDate->format('Y-m-d') !== $payDate
+        ) {
+            $errorMsg = 'Fadlan dooro taariikh sax ah (Invalid payment date).';
+        }
+    }
+
+    if ($errorMsg === '') {
+        try {
+            $paidCents = paymentAmountCents($paidInput, 'Paid amount');
+            $discountCents = paymentAmountCents($discountInput, 'Discount');
+        } catch (InvalidArgumentException $exception) {
+            $errorMsg = $exception->getMessage();
+        }
+    }
+
+    if ($errorMsg === '' && $paidCents <= 0) {
+        $errorMsg = 'Fadlan geli lacagta la bixiyay (Paid Amount must be greater than 0).';
+    }
+
+    if ($errorMsg === '') {
+        try {
+            $pdo->beginTransaction();
+
+            $customerStmt = $pdo->prepare(
+                "SELECT name, current_balance FROM customers WHERE id = ? AND deleted_at IS NULL FOR UPDATE"
+            );
+            $customerStmt->execute([$customerId]);
+            $customer = $customerStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$customer) {
+                throw new InvalidArgumentException('The selected customer was not found.');
+            }
+
+            $previousBalanceCents = (int) round((float) $customer['current_balance'] * 100);
+            $appliedCents = $paidCents + $discountCents;
+            if ($appliedCents > $previousBalanceCents) {
+                throw new InvalidArgumentException('Payment and discount cannot exceed the current customer balance.');
+            }
+            $remainingCents = $previousBalanceCents - $appliedCents;
+
+            $branchStmt = $pdo->prepare("SELECT code FROM branches WHERE id = ? AND status = 'active'");
+            $branchStmt->execute([$branchId]);
+            $branchCode = $branchStmt->fetchColumn();
+            if (!$branchCode) {
+                throw new InvalidArgumentException('The current branch is not active.');
+            }
+
+            $accountStmt = $pdo->prepare(
+                "SELECT fa.id, fa.gl_account_id, pm.id AS payment_method_id, pm.requires_reference "
+                . "FROM financial_accounts fa "
+                . "JOIN payment_methods pm ON pm.id = fa.payment_method_id "
+                . "WHERE pm.code = ? AND pm.status = 'active' AND fa.status = 'active' "
+                . "AND (fa.branch_id = ? OR fa.branch_id IS NULL) "
+                . "ORDER BY (fa.branch_id = ?) DESC, fa.is_main DESC, fa.id LIMIT 1 FOR UPDATE"
+            );
+            $accountStmt->execute([$methodCodes[$payMethod], $branchId, $branchId]);
+            $account = $accountStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$account) {
+                throw new InvalidArgumentException('No active financial account is configured for this payment method and branch.');
+            }
+
+            $referenceNo = trim($_POST['reference_no'] ?? '');
+            if ((bool) $account['requires_reference'] && $referenceNo === '') {
+                throw new InvalidArgumentException(
+                    'This payment method requires a transaction reference. Select Cash On Hand; this form has no reference field.'
+                );
+            }
+
+            $glStmt = $pdo->prepare(
+                "SELECT code, id FROM gl_accounts WHERE code IN ('1100', '6080') "
+                . "AND status = 'active' AND is_postable = 1"
+            );
+            $glStmt->execute();
+            $glAccounts = [];
+            foreach ($glStmt->fetchAll(PDO::FETCH_ASSOC) as $glAccount) {
+                $glAccounts[$glAccount['code']] = (int) $glAccount['id'];
+            }
+            if (!isset($glAccounts['1100']) || ($discountCents > 0 && !isset($glAccounts['6080']))) {
+                throw new RuntimeException('A required active general-ledger account is missing.');
+            }
+
+            $paymentPeriod = $paymentDate->format('Ym');
+            $paymentNo = nextDocumentNumber(
+                $pdo,
+                $branchId,
+                'customer_payment',
+                'PAY',
+                (string) $branchCode,
+                $paymentPeriod
+            );
+            $remainingBalance = paymentDecimal($remainingCents);
+            $previousBalance = paymentDecimal($previousBalanceCents);
+            $paidAmount = paymentDecimal($paidCents);
+            $discount = paymentDecimal($discountCents);
+            $referenceNo = $referenceNo !== '' ? $referenceNo : null;
+
+            $insertPayment = $pdo->prepare(
+                "INSERT INTO customer_payments "
+                . "(payment_no, branch_id, customer_id, payment_date, direction, purpose, payment_method_id, "
+                . "financial_account_id, amount, discount_amount, previous_balance, balance_after, reference_no, "
+                . "notes, created_by, request_uuid) "
+                . "VALUES (?, ?, ?, ?, 'in', 'debt_collection', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $insertPayment->execute([
+                $paymentNo,
+                $branchId,
+                $customerId,
+                $paymentDate->format('Y-m-d'),
+                (int) $account['payment_method_id'],
+                (int) $account['id'],
+                $paidAmount,
+                $discount,
+                $previousBalance,
+                $remainingBalance,
+                $referenceNo,
+                'Customer debt collection',
+                $userId,
+                customerPaymentUuid(),
+            ]);
+            $paymentId = (int) $pdo->lastInsertId();
+
+            $journalPeriod = $paymentDate->format('Ymd');
+            $journalNo = nextDocumentNumber(
+                $pdo,
+                $branchId,
+                'journal',
+                'JE',
+                (string) $branchCode,
+                $journalPeriod
+            );
+            $journalTotal = paymentDecimal($appliedCents);
+            $journalStmt = $pdo->prepare(
+                "INSERT INTO journal_entries "
+                . "(entry_no, branch_id, entry_date, source_type, source_id, description, total_amount, created_by) "
+                . "VALUES (?, ?, ?, 'customer_payment', ?, ?, ?, ?)"
+            );
+            $journalStmt->execute([
+                $journalNo,
+                $branchId,
+                $paymentDate->format('Y-m-d'),
+                $paymentId,
+                'Customer debt payment ' . $paymentNo,
+                $journalTotal,
+                $userId,
+            ]);
+            $journalId = (int) $pdo->lastInsertId();
+
+            $journalLine = $pdo->prepare(
+                "INSERT INTO journal_lines "
+                . "(journal_entry_id, line_no, gl_account_id, branch_id, financial_account_id, customer_id, debit, credit, memo) "
+                . "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $lineNumber = 1;
+            $journalLine->execute([
+                $journalId,
+                $lineNumber++,
+                (int) $account['gl_account_id'],
+                $branchId,
+                (int) $account['id'],
+                $customerId,
+                $paidAmount,
+                '0.00',
+                'Customer debt payment',
+            ]);
+            if ($discountCents > 0) {
+                $journalLine->execute([
+                    $journalId,
+                    $lineNumber++,
+                    $glAccounts['6080'],
+                    $branchId,
+                    null,
+                    $customerId,
+                    $discount,
+                    '0.00',
+                    'Customer settlement discount',
+                ]);
+            }
+            $journalLine->execute([
+                $journalId,
+                $lineNumber,
+                $glAccounts['1100'],
+                $branchId,
+                null,
+                $customerId,
+                '0.00',
+                paymentDecimal($appliedCents),
+                'Accounts receivable settled',
+            ]);
+
+            $updateCustomer = $pdo->prepare(
+                "UPDATE customers SET current_balance = ?, updated_by = ? WHERE id = ?"
+            );
+            $updateCustomer->execute([$remainingBalance, $userId, $customerId]);
+            $updateAccount = $pdo->prepare(
+                "UPDATE financial_accounts SET current_balance = current_balance + ?, updated_by = ? WHERE id = ?"
+            );
+            $updateAccount->execute([$paidAmount, $userId, (int) $account['id']]);
+            $updatePayment = $pdo->prepare(
+                "UPDATE customer_payments SET journal_entry_id = ?, updated_by = ? WHERE id = ?"
+            );
+            $updatePayment->execute([$journalId, $userId, $paymentId]);
+
+            $audit = $pdo->prepare(
+                "INSERT INTO audit_logs "
+                . "(user_id, branch_id, action, entity_type, entity_id, old_values, new_values, ip_address, user_agent) "
+                . "VALUES (?, ?, 'create', 'customer_payment', ?, ?, ?, ?, ?)"
+            );
+            $audit->execute([
+                $userId,
+                $branchId,
+                $paymentId,
+                json_encode(['customer_balance' => $previousBalance]),
+                json_encode([
+                    'payment_no' => $paymentNo,
+                    'customer_id' => $customerId,
+                    'amount' => $paidAmount,
+                    'discount_amount' => $discount,
+                    'balance_after' => $remainingBalance,
+                ]),
+                substr((string) ($_SERVER['REMOTE_ADDR'] ?? ''), 0, 45),
+                substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255),
+            ]);
+
+            $pdo->commit();
+            safeRedirect("payments.php?success=1");
+        } catch (InvalidArgumentException $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $errorMsg = $exception->getMessage();
+        } catch (RuntimeException $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Customer payment rejected: ' . $exception->getMessage());
+            $errorMsg = 'Payment could not be posted because required ERP configuration is missing.';
+        } catch (PDOException $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Customer payment failed: ' . $exception->getMessage());
+            $errorMsg = 'Payment could not be posted. No balances were changed.';
+        }
     }
 }
 ?>
@@ -148,26 +409,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
         <form method="POST" id="paymentForm" class="space-y-5">
             <input type="hidden" name="save_payment" value="1">
             <input type="hidden" name="customer_id" id="selected_customer_id" value="<?= $prefillCust ? $prefillCust['id'] : '' ?>">
-            <input type="hidden" name="customer_phone" id="selected_customer_phone" value="<?= $prefillCust ? htmlspecialchars($prefillCust['phone']) : '' ?>">
+            <input type="hidden" name="customer_phone" id="selected_customer_phone" value="<?= htmlspecialchars($formCustomerPhone) ?>">
 
             <!-- Row 1: Customer Name & Transaction Type -->
             <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Customer Name <span class="text-red-500">*</span></label>
-                    <div class="relative">
-                        <input list="customerList" id="customer_name_input" name="customer_name" required 
-                               value="<?= $prefillCust ? htmlspecialchars($prefillCust['name']) : '' ?>"
-                               placeholder="Search Customer..." autocomplete="off"
-                               oninput="onCustomerInput(this.value)"
-                               class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 placeholder:text-slate-400 focus:border-red-600 outline-none transition-all">
-                        <datalist id="customerList">
-                            <?php foreach ($allCustomers as $c): ?>
-                                <option value="<?= htmlspecialchars($c['name']) ?>" data-id="<?= $c['id'] ?>" data-balance="<?= $c['balance'] ?>" data-phone="<?= htmlspecialchars($c['phone']) ?>">
-                                    <?= htmlspecialchars($c['name']) ?> (Dayn: $<?= number_format($c['balance'], 2) ?>) - <?= htmlspecialchars($c['phone']) ?>
-                                </option>
-                            <?php endforeach; ?>
-                        </datalist>
-                    </div>
+                    <select id="customer_name_input" name="customer_name" required
+                            onchange="onCustomerChange(this)"
+                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-red-600 outline-none transition-all">
+                        <option value="" <?= $prefillCust ? '' : 'selected' ?>>Search customer by name or phone...</option>
+                        <?php foreach ($allCustomers as $c): ?>
+                            <option value="<?= htmlspecialchars($c['name']) ?>"
+                                    data-id="<?= (int) $c['id'] ?>"
+                                    data-balance="<?= htmlspecialchars((string) $c['balance']) ?>"
+                                    data-phone="<?= htmlspecialchars($c['phone'] ?? '') ?>"
+                                    <?= $prefillCustId === (int) $c['id'] ? 'selected' : '' ?>>
+                                <?= htmlspecialchars($c['name']) ?><?= !empty($c['phone']) ? ' - ' . htmlspecialchars($c['phone']) : '' ?>
+                                (Balance: $<?= number_format((float) $c['balance'], 2) ?>)
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
                 </div>
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Transaction Type</label>
@@ -180,12 +442,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
             <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Previous Balance</label>
-                    <input type="number" step="0.01" name="previous_balance" id="previous_balance" value="0.00" readonly
+                    <input type="number" step="0.01" name="previous_balance" id="previous_balance" value="<?= $prefillCust ? number_format((float) $prefillCust['balance'], 2, '.', '') : '0.00' ?>" readonly
                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-xs font-bold text-slate-800 outline-none">
                 </div>
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Discount</label>
-                    <input type="number" step="0.01" name="discount" id="discount" value="0" oninput="calculateBalance()"
+                    <input type="number" step="0.01" name="discount" id="discount" value="<?= htmlspecialchars((string) $formDiscount) ?>" oninput="calculateBalance()"
                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 placeholder:text-slate-400 focus:border-red-600 outline-none transition-all">
                 </div>
             </div>
@@ -194,7 +456,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
             <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Paid Amount <span class="text-red-500">*</span></label>
-                    <input type="number" step="0.01" name="paid_amount" id="paid_amount" value="0.00" required oninput="calculateBalance()"
+                    <input type="number" step="0.01" name="paid_amount" id="paid_amount" value="<?= htmlspecialchars((string) $formPaidAmount) ?>" required oninput="calculateBalance()"
                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-red-600 focus:border-red-600 outline-none transition-all">
                 </div>
                 <div>
@@ -208,18 +470,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
             <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Date</label>
-                    <input type="date" name="payment_date" value="<?= date('Y-m-d') ?>"
+                    <input type="date" name="payment_date" value="<?= htmlspecialchars((string) $formPaymentDate) ?>"
                            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-red-600 outline-none transition-all">
                 </div>
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Payment Method</label>
                     <select name="payment_method" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-red-600 outline-none transition-all cursor-pointer">
                         <option value="">Select Payment Method</option>
-                        <option value="Zaad Services" selected>Zaad Services</option>
-                        <option value="Cash On Hand">Cash On Hand</option>
-                        <option value="E-Dahab">E-Dahab</option>
-                        <option value="EVC Plus">EVC Plus</option>
-                        <option value="Bank Transfer">Bank Transfer</option>
+                        <option value="Zaad Services" <?= $formPaymentMethod === 'Zaad Services' ? 'selected' : '' ?>>Zaad Services</option>
+                        <option value="Cash On Hand" <?= $formPaymentMethod === 'Cash On Hand' ? 'selected' : '' ?>>Cash On Hand</option>
+                        <option value="E-Dahab" <?= $formPaymentMethod === 'E-Dahab' ? 'selected' : '' ?>>E-Dahab</option>
+                        <option value="EVC Plus" <?= $formPaymentMethod === 'EVC Plus' ? 'selected' : '' ?>>EVC Plus</option>
+                        <option value="Bank Transfer" <?= $formPaymentMethod === 'Bank Transfer' ? 'selected' : '' ?>>Bank Transfer</option>
                     </select>
                 </div>
             </div>
@@ -237,17 +499,59 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
     </div>
 </main>
 
-<script>
-const customerData = <?= json_encode($allCustomers) ?>;
+<style>
+#customer_name_input + .select2-container {
+    width: 100% !important;
+    font-size: 0.75rem;
+}
+#customer_name_input + .select2-container .select2-selection--single {
+    height: 42px;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.75rem;
+    background: #fff;
+}
+#customer_name_input + .select2-container .select2-selection__rendered {
+    color: #0f172a;
+    font-size: 0.75rem;
+    line-height: 40px;
+    padding-left: 14px;
+    padding-right: 30px;
+}
+#customer_name_input + .select2-container .select2-selection__arrow {
+    height: 40px;
+    right: 7px;
+}
+.select2-dropdown {
+    border-color: #e2e8f0;
+    border-radius: 0.75rem;
+    overflow: hidden;
+}
+.select2-results__option {
+    font-size: 0.75rem;
+    padding: 8px 12px;
+}
+.select2-container--default .select2-results__option--highlighted[aria-selected] {
+    background: #c00000;
+}
+</style>
 
-function onCustomerInput(val) {
-    const cust = customerData.find(c => c.name.toLowerCase() === val.trim().toLowerCase());
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/select2@4.0.13/dist/js/select2.min.js"></script>
+<script>
+const customerData = <?= json_encode($allCustomers, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+
+function onCustomerChange(select) {
+    const option = select.options[select.selectedIndex];
+    const customerId = option ? (option.dataset.id || '') : '';
+    const cust = customerData.find(c => String(c.id) === String(customerId));
     if (cust) {
         document.getElementById('selected_customer_id').value = cust.id;
         document.getElementById('selected_customer_phone').value = cust.phone || '';
         document.getElementById('previous_balance').value = parseFloat(cust.balance || 0).toFixed(2);
     } else {
         document.getElementById('selected_customer_id').value = '';
+        document.getElementById('selected_customer_phone').value = '';
+        document.getElementById('previous_balance').value = '0.00';
     }
     calculateBalance();
 }
@@ -261,12 +565,17 @@ function calculateBalance() {
     document.getElementById('remaining_balance').value = rem.toFixed(2);
 }
 
-<?php if ($prefillCust): ?>
 document.addEventListener('DOMContentLoaded', function() {
-    document.getElementById('previous_balance').value = parseFloat(<?= json_encode($prefillCust['balance']) ?> || 0).toFixed(2);
-    calculateBalance();
+    const customerSelect = document.getElementById('customer_name_input');
+    if (window.jQuery && jQuery.fn.select2) {
+        jQuery(customerSelect).select2({
+            width: '100%',
+            minimumResultsForSearch: 0,
+            placeholder: 'Search customer by name or phone'
+        });
+    }
+    onCustomerChange(customerSelect);
 });
-<?php endif; ?>
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

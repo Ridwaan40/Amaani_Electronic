@@ -43,36 +43,194 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     if ($_POST['action'] === 'bulk_register') {
         $productsJson = $_POST['queued_products_json'] ?? '[]';
         $items = json_decode($productsJson, true);
-        if (!empty($items) && is_array($items)) {
-            $count = 0;
-            $stmt = $pdo->prepare("INSERT INTO products (code, name, category, subcategory, type, unit, stock_qty, retail_price, wholesale_price, last_price, prev_price, prev_wholesale, supplier, notes, barcode, created_user, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Admin', CURDATE())");
-            foreach ($items as $item) {
-                $name = trim($item['name'] ?? '');
-                if (!$name) continue;
-                $cleanSlug = preg_replace('/[^A-Za-z0-9]/', '', substr($name, 0, 8));
-                $serialCode = ($cleanSlug ? strtoupper($cleanSlug) : 'ITEM') . '-' . rand(100, 999);
-                $barcode = '20000' . rand(10000000, 99999999);
-                $subCatVal = trim($item['subcategory'] ?? $item['type'] ?? 'General');
-                $stmt->execute([
-                    $serialCode, $name,
-                    $item['category'] ?? 'General',
-                    $subCatVal, $subCatVal,
-                    $item['unit'] ?? 'Pcs',
-                    intval($item['qty'] ?? 1),
-                    floatval($item['retail_price'] ?? 0),
-                    floatval($item['wholesale_price'] ?? 0),
-                    floatval($item['last_price'] ?? 0),
-                    floatval($item['prev_price'] ?? 0),
-                    floatval($item['prev_wholesale'] ?? 0),
-                    $item['supplier'] ?? '',
-                    $item['notes'] ?? '',
-                    $barcode
-                ]);
-                $count++;
-            }
-            $successMsg = "Successfully registered $count products into inventory!";
-        } else {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($items) || $items === []) {
             $errorMsg = "No products found in the queue to register.";
+        } else {
+            $branchName = trim((string) $currentBranch);
+            $userId = (int) ($_SESSION['user']['id'] ?? 0);
+            $sessionBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+            $isSuperAdmin = !empty($_SESSION['user']['is_super_admin']);
+
+            try {
+                if ($branchName === '' || $branchName === 'All Branches') {
+                    throw new InvalidArgumentException('Select one branch before registering inventory.');
+                }
+                if ($userId <= 0) {
+                    throw new InvalidArgumentException('Your user session is missing. Please sign in again.');
+                }
+
+                $branchQuery = $pdo->prepare("SELECT id, code FROM branches WHERE name = ? AND status = 'active' LIMIT 1");
+                $branchQuery->execute([$branchName]);
+                $branch = $branchQuery->fetch(PDO::FETCH_ASSOC);
+                if (!$branch) {
+                    throw new InvalidArgumentException('The selected branch is not active or does not exist.');
+                }
+                $branchId = (int) $branch['id'];
+                if (!$isSuperAdmin && $branchId !== $sessionBranchId) {
+                    throw new InvalidArgumentException('You cannot register inventory for another branch.');
+                }
+
+                $warehouseQuery = $pdo->prepare(
+                    "SELECT id FROM warehouses WHERE branch_id = ? AND status = 'active' "
+                    . 'ORDER BY is_default DESC, id LIMIT 1'
+                );
+                $warehouseQuery->execute([$branchId]);
+                $warehouseId = (int) $warehouseQuery->fetchColumn();
+                if ($warehouseId <= 0) {
+                    throw new InvalidArgumentException('No active warehouse is configured for the selected branch.');
+                }
+
+                $categoryQuery = $pdo->prepare(
+                    "SELECT id, is_serialized_default FROM categories WHERE name = ? AND status = 'active' LIMIT 1"
+                );
+                $unitQuery = $pdo->prepare(
+                    "SELECT id FROM units WHERE status = 'active' AND (code = ? OR name = ?) ORDER BY id LIMIT 1"
+                );
+                $supplierQuery = $pdo->prepare(
+                    "SELECT id FROM suppliers WHERE name = ? AND status = 'active' AND deleted_at IS NULL ORDER BY id LIMIT 1"
+                );
+                $productInsert = $pdo->prepare(
+                    'INSERT INTO products '
+                    . '(sku, name, category_id, unit_id, item_condition, product_kind, is_serialized, description, '
+                    . 'retail_price, wholesale_price, last_cost, default_supplier_id, status, created_by) '
+                    . "VALUES (?, ?, ?, ?, ?, 'stock', 0, ?, ?, ?, ?, ?, 'active', ?)"
+                );
+                $branchProductInsert = $pdo->prepare(
+                    'INSERT INTO branch_products (branch_id, product_id, is_active, created_by) VALUES (?, ?, 1, ?)'
+                );
+                $balanceInsert = $pdo->prepare(
+                    'INSERT INTO stock_balances '
+                    . '(warehouse_id, product_id, branch_id, qty_on_hand, avg_cost, last_movement_at) '
+                    . 'VALUES (?, ?, ?, ?, ?, NOW())'
+                );
+                $movementInsert = $pdo->prepare(
+                    'INSERT INTO stock_movements '
+                    . '(branch_id, warehouse_id, product_id, movement_type, qty_change, unit_cost, balance_after, '
+                    . 'ref_type, ref_id, movement_date, notes, created_by) '
+                    . "VALUES (?, ?, ?, 'opening', ?, ?, ?, 'product_opening', ?, CURRENT_DATE(), ?, ?)"
+                );
+
+                $pdo->beginTransaction();
+                $count = 0;
+                foreach ($items as $item) {
+                    if (!is_array($item)) {
+                        throw new InvalidArgumentException('The product queue contains an invalid entry.');
+                    }
+
+                    $name = trim(is_scalar($item['name'] ?? null) ? (string) $item['name'] : '');
+                    $categoryName = trim(is_scalar($item['category'] ?? null) ? (string) $item['category'] : '');
+                    $subcategory = trim(is_scalar($item['subcategory'] ?? ($item['type'] ?? null))
+                        ? (string) ($item['subcategory'] ?? $item['type'])
+                        : '');
+                    $unitCode = trim(is_scalar($item['unit'] ?? null) ? (string) $item['unit'] : '');
+                    $supplierName = trim(is_scalar($item['supplier'] ?? null) ? (string) $item['supplier'] : '');
+                    $notes = trim(is_scalar($item['notes'] ?? null) ? (string) $item['notes'] : '');
+
+                    if ($name === '' || $categoryName === '' || $subcategory === '' || $unitCode === '') {
+                        throw new InvalidArgumentException('Each product needs a name, category, subcategory, and unit.');
+                    }
+                    if (mb_strlen($name) > 200) {
+                        throw new InvalidArgumentException('Product names must be 200 characters or fewer.');
+                    }
+
+                    $quantity = filter_var($item['qty'] ?? null, FILTER_VALIDATE_INT);
+                    $retailPrice = $item['retail_price'] ?? null;
+                    $wholesalePrice = $item['wholesale_price'] ?? 0;
+                    $unitCost = $item['last_price'] ?? 0;
+                    if ($quantity === false || $quantity <= 0
+                        || !is_numeric($retailPrice) || !is_finite((float) $retailPrice) || (float) $retailPrice < 0
+                        || !is_numeric($wholesalePrice) || !is_finite((float) $wholesalePrice) || (float) $wholesalePrice < 0
+                        || !is_numeric($unitCost) || !is_finite((float) $unitCost) || (float) $unitCost < 0) {
+                        throw new InvalidArgumentException('Product quantity and prices must be valid non-negative values.');
+                    }
+
+                    $categoryQuery->execute([$categoryName]);
+                    $category = $categoryQuery->fetch(PDO::FETCH_ASSOC);
+                    if (!$category) {
+                        throw new InvalidArgumentException('Category "' . $categoryName . '" is not active. Choose an active category.');
+                    }
+                    if (!empty($category['is_serialized_default'])) {
+                        throw new InvalidArgumentException(
+                            'Category "' . $categoryName . '" requires serial-number entry, which this form does not collect.'
+                        );
+                    }
+
+                    $unitQuery->execute([$unitCode, $unitCode]);
+                    $unitId = (int) $unitQuery->fetchColumn();
+                    if ($unitId <= 0) {
+                        throw new InvalidArgumentException('Unit "' . $unitCode . '" is not configured in the ERP units list.');
+                    }
+
+                    $supplierId = null;
+                    if ($supplierName !== '') {
+                        $supplierQuery->execute([$supplierName]);
+                        $supplierId = $supplierQuery->fetchColumn();
+                        if ($supplierId === false) {
+                            throw new InvalidArgumentException('Supplier "' . $supplierName . '" is not active in the supplier list.');
+                        }
+                        $supplierId = (int) $supplierId;
+                    }
+
+                    $descriptionParts = [];
+                    if (strtolower($subcategory) !== 'general') {
+                        $descriptionParts[] = 'Subcategory: ' . $subcategory;
+                    }
+                    if ($notes !== '') {
+                        $descriptionParts[] = $notes;
+                    }
+                    $description = $descriptionParts ? implode("\n", $descriptionParts) : null;
+                    $condition = stripos($subcategory, 'used') !== false ? 'used' : 'new';
+                    $sku = 'INV-' . strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) $branch['code']))
+                        . '-' . strtoupper(bin2hex(random_bytes(5)));
+                    $retailPrice = (float) $retailPrice;
+                    $wholesalePrice = (float) $wholesalePrice;
+                    $unitCost = (float) $unitCost;
+
+                    $productInsert->execute([
+                        $sku,
+                        $name,
+                        (int) $category['id'],
+                        $unitId,
+                        $condition,
+                        $description,
+                        $retailPrice,
+                        $wholesalePrice,
+                        $unitCost,
+                        $supplierId,
+                        $userId
+                    ]);
+                    $productId = (int) $pdo->lastInsertId();
+
+                    $branchProductInsert->execute([$branchId, $productId, $userId]);
+                    $balanceInsert->execute([$warehouseId, $productId, $branchId, $quantity, $unitCost]);
+                    $movementInsert->execute([
+                        $branchId,
+                        $warehouseId,
+                        $productId,
+                        $quantity,
+                        $unitCost,
+                        $quantity,
+                        $productId,
+                        'Initial inventory registration',
+                        $userId
+                    ]);
+                    $count++;
+                }
+
+                $pdo->commit();
+                $successMsg = "Successfully registered $count products into inventory!";
+            } catch (InvalidArgumentException $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                $errorMsg = $e->getMessage();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                error_log('Bulk inventory registration failed: ' . $e->getMessage());
+                $errorMsg = 'Unable to register products due to a database error. No products were saved.';
+            }
         }
     }
 }

@@ -1,4 +1,6 @@
 <?php
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::csrfToken();
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
 
@@ -15,64 +17,99 @@ $viewMode        = trim($_GET['view']       ?? 'item'); // 'item' | 'invoice'
 if ($perPage <= 0) $perPage = 25;
 
 // ── Build query ──────────────────────────────────────────────────────────────
-$where  = ["1=1", "si.sale_type != 'Returned'"];
+$where  = ["s.status <> 'cancelled'"];
 $params = [];
 
 if ($currentBranch !== 'All Branches') {
-    $where[]  = "(si.branch = ? OR si.branch LIKE ?)";
+    $where[]  = "(b.name = ? OR b.name LIKE ?)";
     $params[] = $currentBranch;
     $params[] = "%$currentBranch%";
 }
 if (!empty($filterProduct)) {
-    $where[]  = "si.product_name LIKE ?";
+    $where[]  = "COALESCE(NULLIF(si.description, ''), p.name, '') LIKE ?";
     $params[] = "%$filterProduct%";
 }
 if (!empty($filterCustomer)) {
-    $where[]  = "s.customer_name LIKE ?";
+    $where[]  = "c.name LIKE ?";
     $params[] = "%$filterCustomer%";
 }
 if (!empty($filterPhone)) {
-    $where[]  = "s.phone LIKE ?";
+    $where[]  = "c.phone LIKE ?";
     $params[] = "%$filterPhone%";
 }
 if (!empty($filterMethod)) {
-    $where[]  = "s.payment_method = ?";
-    $params[] = $filterMethod;
+    if ($filterMethod === 'Credit') {
+        $where[] = "s.paid_amount <= 0";
+    } else {
+        $paymentMethodCodes = [
+            'Cash' => 'cash',
+            'Cash On Hand' => 'cash',
+            'ZAAD' => 'zaad',
+            'eDahab' => 'edahab',
+            'Cheque' => 'cheque',
+        ];
+        $where[] = "EXISTS ("
+            . "SELECT 1 FROM customer_payments cp "
+            . "JOIN payment_methods pm ON pm.id = cp.payment_method_id "
+            . "WHERE cp.sale_id = s.id AND cp.direction = 'in' "
+            . "AND cp.purpose = 'sale' AND cp.status = 'posted' AND pm.code = ?"
+            . ")";
+        $params[] = $paymentMethodCodes[$filterMethod] ?? $filterMethod;
+    }
 }
 if (!empty($filterCashier)) {
-    $where[]  = "si.created_by = ?";
+    $where[]  = "u.full_name = ?";
     $params[] = $filterCashier;
 }
 if (!empty($filterStartDate)) {
-    $where[]  = "si.created_at >= ?";
+    $where[]  = "s.sale_datetime >= ?";
     $params[] = $filterStartDate . ' 00:00:00';
 }
 if (!empty($filterEndDate)) {
-    $where[]  = "si.created_at <= ?";
+    $where[]  = "s.sale_datetime <= ?";
     $params[] = $filterEndDate . ' 23:59:59';
 }
 
 $whereClause = implode(" AND ", $where);
 
-$sql = "SELECT si.*,
-               s.customer_name,
-               s.phone          AS customer_phone,
+$sql = "SELECT si.id,
+               s.sale_no        AS transaction_id,
+               COALESCE(NULLIF(si.description, ''), p.name, 'Service') AS product_name,
+               CASE WHEN si.item_kind = 'service' THEN 'Service' ELSE COALESCE(p.unit, 'Pcs') END AS unit,
+               si.qty,
+               si.returned_qty,
+               si.unit_price    AS sold_price,
+               si.line_total    AS total_price,
+               si.item_kind     AS sale_type,
+               u.full_name      AS created_by,
+               b.name           AS branch,
+               c.name           AS customer_name,
+               c.phone          AS customer_phone,
                s.subtotal,
-               s.discount,
-               s.total_sale,
+               s.discount_amount AS discount,
+               s.net_total      AS total_sale,
                s.paid_amount,
-               (s.total_sale - s.paid_amount) AS balance,
-               s.payment_method,
+               s.balance_amount AS balance,
+               COALESCE(
+                   (SELECT GROUP_CONCAT(DISTINCT pm.name ORDER BY pm.sort_order SEPARATOR ', ')
+                    FROM customer_payments cp
+                    JOIN payment_methods pm ON pm.id = cp.payment_method_id
+                    WHERE cp.sale_id = s.id AND cp.direction = 'in'
+                      AND cp.purpose = 'sale' AND cp.status = 'posted'),
+                   CASE WHEN s.paid_amount <= 0 THEN 'Credit' ELSE 'Unspecified' END
+               ) AS payment_method,
                s.notes          AS sale_notes,
                s.sale_date,
-               s.return_date,
-               s.status         AS sale_status
+               (SELECT MAX(sr.return_date) FROM sales_returns sr WHERE sr.sale_id = s.id) AS return_date,
+               s.return_status AS return_status,
+               s.status         AS sale_status,
+               s.sale_datetime  AS created_at
         FROM sale_items si
-        LEFT JOIN sales s ON (
-            s.invoice_number = si.transaction_id
-            OR CONCAT('#', s.invoice_number) = si.transaction_id
-            OR s.invoice_number = REPLACE(si.transaction_id, '#', '')
-        )
+        JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN customers c ON c.id = s.customer_id
+        LEFT JOIN products p ON p.id = si.product_id
+        LEFT JOIN branches b ON b.id = s.branch_id
+        LEFT JOIN users u ON u.id = s.created_by
         WHERE $whereClause
         ORDER BY si.id DESC
         LIMIT $perPage";
@@ -82,8 +119,11 @@ $stmt->execute($params);
 $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Cashiers list for filter dropdown
-$cashierRows = $pdo->query("SELECT DISTINCT created_by FROM sale_items WHERE created_by IS NOT NULL AND created_by <> '' ORDER BY created_by")->fetchAll(PDO::FETCH_COLUMN);
-
+$cashierRows = $pdo->query(
+    "SELECT DISTINCT u.full_name FROM sales s "
+    . "JOIN users u ON u.id = s.created_by "
+    . "ORDER BY u.full_name"
+)->fetchAll(PDO::FETCH_COLUMN);
 $totalItemsCount = count($items);
 
 // ── Build Transaction Master Map for JavaScript ──────────────────────────────
@@ -103,6 +143,7 @@ foreach ($items as $it) {
             'date'          => !empty($it['sale_date']) ? $it['sale_date'] : (!empty($it['created_at']) ? substr($it['created_at'], 0, 10) : date('Y-m-d')),
             'createdAt'     => $it['created_at']      ?? date('Y-m-d H:i:s'),
             'returnDate'    => $it['return_date']    ?? '',
+            'returnStatus'  => $it['return_status']  ?? 'none',
             'paymentMethod' => $it['payment_method'] ?? 'Cash On Hand',
             'subtotal'      => floatval($it['subtotal']   ?? $it['total_price']),
             'discount'      => floatval($it['discount']   ?? 0),
@@ -318,6 +359,8 @@ foreach ($items as $it) {
                         $name = $it['product_name'] ?? 'Product';
                         $unit = $it['unit'] ?? 'Pcs';
                         $qty = intval($it['qty'] ?? 1);
+                        $availableQty = max(0, (float) ($it['qty'] ?? 0) - (float) ($it['returned_qty'] ?? 0));
+                        $availableQtyLabel = rtrim(rtrim(number_format($availableQty, 3, '.', ''), '0'), '.');
                         $soldPrice = floatval($it['sold_price'] ?? $it['unit_price'] ?? 0);
                         $totalPrice = floatval($it['total_price'] ?? ($soldPrice * $qty));
                         $txId = $it['transaction_id'] ?? ('#' . $id);
@@ -329,6 +372,7 @@ foreach ($items as $it) {
                         $custPhone = $it['customer_phone'] ?? 'N/A';
                         $payMethod = $it['payment_method'] ?? 'Cash On Hand';
                         $notes = $it['sale_notes'] ?? '';
+                        $returnStatus = strtolower((string) ($it['return_status'] ?? 'none'));
                         $paidAmt  = floatval($it['paid_amount'] ?? 0);
                         $totalSale = floatval($it['total_sale'] ?? $totalPrice);
                         $balanceAmt = floatval($it['balance'] ?? ($totalSale - $paidAmt));
@@ -350,9 +394,16 @@ foreach ($items as $it) {
                     <tr class="hover:bg-slate-50/80 transition-colors" id="sale-row-<?= $id ?>">
                         <!-- REF -->
                         <td class="py-3 px-3 font-semibold">
-                            <span class="inline-block bg-slate-100 text-slate-800 px-2 py-0.5 rounded text-[11px] font-mono font-bold border border-slate-200 cursor-pointer hover:bg-red-50 hover:text-red-700" onclick="openSoldProductsModal('<?= htmlspecialchars($cleanTx, ENT_QUOTES) ?>')">
-                                <?= htmlspecialchars($txId) ?>
-                            </span>
+                            <div class="flex flex-col items-start gap-1">
+                                <span class="inline-block bg-slate-100 text-slate-800 px-2 py-0.5 rounded text-[11px] font-mono font-bold border border-slate-200 cursor-pointer hover:bg-red-50 hover:text-red-700" onclick="openSoldProductsModal('<?= htmlspecialchars($cleanTx, ENT_QUOTES) ?>')">
+                                    <?= htmlspecialchars($txId) ?>
+                                </span>
+                                <?php if ($returnStatus === 'full'): ?>
+                                    <span class="inline-flex bg-red-100 text-red-700 px-2 py-0.5 rounded text-[9px] font-black border border-red-200">RETURNED</span>
+                                <?php elseif ($returnStatus === 'partial'): ?>
+                                    <span class="inline-flex bg-amber-100 text-amber-700 px-2 py-0.5 rounded text-[9px] font-black border border-amber-200">PARTIALLY RETURNED</span>
+                                <?php endif; ?>
+                            </div>
                         </td>
 
                         <!-- CUSTOMER NAME -->
@@ -449,9 +500,11 @@ foreach ($items as $it) {
                                 </button>
 
                                 <!-- 4. Return Sales Items -->
-                                <button type="button" onclick="returnSaleItemRow(<?= $id ?>, '<?= htmlspecialchars(addslashes($name), ENT_QUOTES) ?>', <?= $qty ?>)" class="p-1.5 rounded-lg bg-orange-50 hover:bg-orange-100 text-orange-600 border border-orange-200 transition-all active:scale-95 cursor-pointer" title="Return Sales Item">
-                                    <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
-                                </button>
+                                <?php if (($it['sale_type'] ?? '') === 'product' && $availableQty > 0): ?>
+                                    <button type="button" onclick="returnSaleItemRow(<?= (int) $id ?>, <?= htmlspecialchars(json_encode($name, JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8') ?>, <?= number_format($availableQty, 3, '.', '') ?>)" class="p-1.5 rounded-lg bg-orange-50 hover:bg-orange-100 text-orange-600 border border-orange-200 transition-all active:scale-95 cursor-pointer" title="Return Sales Item">
+                                        <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                                    </button>
+                                <?php endif; ?>
 
                                 <!-- 5. Delete -->
                                 <button type="button" onclick="deleteSaleItemRow(<?= $id ?>, '<?= htmlspecialchars(addslashes($name), ENT_QUOTES) ?>')" class="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 transition-all active:scale-95 cursor-pointer" title="Delete">
@@ -805,7 +858,11 @@ function openSoldProductsModal(txKey) {
     }
 
     // Set Modal Header & Pills
-    document.getElementById('sp-modal-title').textContent = "Sold Products • Transaction " + data.txId;
+    const returnStatusLabel = data.returnStatus === 'full'
+        ? 'RETURNED'
+        : (data.returnStatus === 'partial' ? 'PARTIALLY RETURNED' : '');
+    document.getElementById('sp-modal-title').textContent =
+        "Sold Products • Transaction " + data.txId + (returnStatusLabel ? " • " + returnStatusLabel : "");
     document.getElementById('sp-cust-name').textContent = data.customerName || 'Walk-In Customer';
     document.getElementById('sp-cust-phone').textContent = data.customerPhone || 'N/A';
     
@@ -924,7 +981,17 @@ function printInvoiceDirect(txKey) {
 
     // ── Payment Status Stamp (3 tiers) ──
     const stampBox = document.getElementById('print-stamp-box');
-    if (paid <= 0) {
+    if (data.returnStatus === 'full') {
+        stampBox.innerHTML = `
+            <div style="display:inline-flex; align-items:center; gap:6px; border:2px dashed #dc2626; color:#b91c1c; background:rgba(254,226,226,0.65); border-radius:12px; padding:8px 20px; font-weight:900; font-size:13px; text-transform:uppercase; letter-spacing:2px; transform:rotate(-3deg);">
+                RETURNED
+            </div>`;
+    } else if (data.returnStatus === 'partial') {
+        stampBox.innerHTML = `
+            <div style="display:inline-flex; align-items:center; gap:6px; border:2px dashed #f97316; color:#c2410c; background:rgba(255,237,213,0.65); border-radius:12px; padding:8px 20px; font-weight:900; font-size:13px; text-transform:uppercase; letter-spacing:2px; transform:rotate(-3deg);">
+                PARTIALLY RETURNED
+            </div>`;
+    } else if (paid <= 0) {
         // NOT PAID — red
         stampBox.innerHTML = `
             <div style="display:inline-flex; align-items:center; gap:6px; border:2px dashed #dc2626; color:#dc2626; background:rgba(254,226,226,0.5); border-radius:12px; padding:8px 20px; font-weight:900; font-size:13px; text-transform:uppercase; letter-spacing:2px; transform:rotate(-3deg);">
@@ -1015,7 +1082,7 @@ function returnSaleItemRow(id, name, qty) {
     fetch('api/return_sale_item.php', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, qty })
+        body: JSON.stringify({ id, qty, csrf_token: <?= json_encode(ErpSecurity::csrfToken()) ?> })
     })
     .then(r => r.json())
     .then(res => {
@@ -1030,9 +1097,10 @@ function returnSaleItemRow(id, name, qty) {
             // Show brief toast/alert
             const toast = document.createElement('div');
             toast.className = 'fixed bottom-5 right-5 z-50 bg-emerald-600 text-white text-sm font-bold px-5 py-3 rounded-xl shadow-lg';
-            toast.textContent = `✅ Returned ${res.qty_returned} qty of "${res.product}". Stock restored.`;
+            toast.textContent = `Return ${res.return_no} posted. $${res.balance_applied} applied to invoice balance; $${res.refund_paid} refunded. Stock restored.`;
             document.body.appendChild(toast);
             setTimeout(() => toast.remove(), 3500);
+            setTimeout(() => location.reload(), 900);
         } else {
             alert('Error returning item: ' + (res.error || 'Failed to return.'));
         }

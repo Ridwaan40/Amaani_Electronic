@@ -11,58 +11,76 @@ $perPage         = intval($_GET['per_page'] ?? 25);
 if ($perPage <= 0) $perPage = 25;
 
 // ── Build query ──────────────────────────────────────────────────────────────
-$where  = ["1=1", "si.sale_type != 'Returned'"];
+$where  = ["s.status <> 'cancelled'"];
 $params = [];
 
 if ($currentBranch !== 'All Branches') {
-    $where[]  = "(si.branch = ? OR si.branch LIKE ?)";
+    $where[]  = "(b.name = ? OR b.name LIKE ?)";
     $params[] = $currentBranch;
     $params[] = "%$currentBranch%";
 }
 
 if (!empty($filterProduct)) {
-    $where[]  = "si.product_name LIKE ?";
+    $where[]  = "COALESCE(NULLIF(si.description, ''), p.name, '') LIKE ?";
     $params[] = "%$filterProduct%";
 }
 
 if (!empty($filterRef)) {
     $cleanRef = str_replace('#', '', $filterRef);
-    $where[]  = "(si.transaction_id LIKE ? OR si.transaction_id LIKE ?)";
+    $where[]  = "(s.sale_no LIKE ? OR REPLACE(s.sale_no, '#', '') LIKE ?)";
     $params[] = "%$filterRef%";
     $params[] = "%$cleanRef%";
 }
 
 if (!empty($filterStartDate)) {
-    $where[]  = "si.created_at >= ?";
+    $where[]  = "s.sale_datetime >= ?";
     $params[] = $filterStartDate . ' 00:00:00';
 }
 
 if (!empty($filterEndDate)) {
-    $where[]  = "si.created_at <= ?";
+    $where[]  = "s.sale_datetime <= ?";
     $params[] = $filterEndDate . ' 23:59:59';
 }
 
 $whereClause = implode(" AND ", $where);
 
-$sql = "SELECT si.*,
-               s.customer_name,
-               s.phone          AS customer_phone,
+$sql = "SELECT si.id,
+               s.sale_no        AS transaction_id,
+               COALESCE(NULLIF(si.description, ''), p.name, 'Service') AS product_name,
+               CASE WHEN si.item_kind = 'service' THEN 'Service' ELSE COALESCE(p.unit, 'Pcs') END AS unit,
+               si.qty,
+               si.unit_price    AS sold_price,
+               si.line_total    AS total_price,
+               si.item_kind     AS sale_type,
+               u.full_name      AS created_by,
+               b.name           AS branch,
+               c.name           AS customer_name,
+               c.phone          AS customer_phone,
                s.subtotal,
-               s.discount,
-               s.total_sale,
+               s.discount_amount AS discount,
+               s.net_total      AS total_sale,
                s.paid_amount,
-               (s.total_sale - s.paid_amount) AS balance,
-               s.payment_method,
+               s.balance_amount AS balance,
+               COALESCE(
+                   (SELECT GROUP_CONCAT(DISTINCT pm.name ORDER BY pm.sort_order SEPARATOR ', ')
+                    FROM customer_payments cp
+                    JOIN payment_methods pm ON pm.id = cp.payment_method_id
+                    WHERE cp.sale_id = s.id AND cp.direction = 'in'
+                      AND cp.purpose = 'sale' AND cp.status = 'posted'),
+                   CASE WHEN s.paid_amount <= 0 THEN 'Credit' ELSE 'Unspecified' END
+               ) AS payment_method,
                s.notes          AS sale_notes,
                s.sale_date,
-               s.return_date,
-               s.status         AS sale_status
+               (SELECT MAX(sr.return_date) FROM sales_returns sr WHERE sr.sale_id = s.id) AS return_date,
+               s.return_status AS return_status,
+               s.status         AS sale_status,
+               s.sale_datetime  AS created_at
         FROM sale_items si
-        LEFT JOIN sales s ON (
-            s.invoice_number = si.transaction_id 
-            OR CONCAT('#', s.invoice_number) = si.transaction_id 
-            OR s.invoice_number = REPLACE(si.transaction_id, '#', '')
-        )
+        JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN customers c ON c.id = s.customer_id
+        LEFT JOIN products p ON p.id = si.product_id
+        LEFT JOIN branches b ON b.id = s.branch_id
+        LEFT JOIN users u ON u.id = s.created_by
         WHERE $whereClause
         ORDER BY si.id DESC
         LIMIT $perPage";
@@ -92,6 +110,7 @@ foreach ($items as $it) {
             'branch'        => $it['branch']          ?? 'Boorama Branch',
             'date'          => !empty($it['sale_date']) ? $it['sale_date'] : (!empty($it['created_at']) ? substr($it['created_at'], 0, 10) : date('Y-m-d')),
             'returnDate'    => $it['return_date']    ?? '',
+            'returnStatus'  => $it['return_status']  ?? 'none',
             'paymentMethod' => $it['payment_method'] ?? 'Cash On Hand',
             'subtotal'      => floatval($it['subtotal']   ?? $it['total_price']),
             'discount'      => floatval($it['discount']   ?? 0),
@@ -341,6 +360,7 @@ foreach ($items as $it) {
                             $branch = $it['branch'] ?? 'Boorama Branch';
                             $txId = $it['transaction_id'] ?? ('#' . $id);
                             $cleanTx = str_replace('#', '', $txId);
+                            $returnStatus = strtolower((string) ($it['return_status'] ?? 'none'));
                             $createdBy = $it['created_by'] ?? 'Ridwaan';
                             $createdAt = $it['created_at'] ?? '';
                             $displayDate = $createdAt ? date('d-m-Y H:i', strtotime($createdAt)) : date('d-m-Y');
@@ -409,10 +429,17 @@ foreach ($items as $it) {
 
                             <!-- TRANSACTION ID -->
                             <td class="py-3 px-3">
-                                <span class="inline-flex items-center gap-1 bg-slate-100 text-slate-800 px-2 py-0.5 rounded text-[11px] font-mono font-bold border border-slate-200/60">
-                                    <i data-lucide="receipt" class="w-3 h-3 text-slate-500"></i>
-                                    <?= htmlspecialchars($txId) ?>
-                                </span>
+                                <div class="flex flex-col items-start gap-1">
+                                    <span class="inline-flex items-center gap-1 bg-slate-100 text-slate-800 px-2 py-0.5 rounded text-[11px] font-mono font-bold border border-slate-200/60">
+                                        <i data-lucide="receipt" class="w-3 h-3 text-slate-500"></i>
+                                        <?= htmlspecialchars($txId) ?>
+                                    </span>
+                                    <?php if ($returnStatus === 'full'): ?>
+                                        <span class="inline-flex bg-red-100 text-red-700 px-2 py-0.5 rounded text-[9px] font-black border border-red-200">RETURNED</span>
+                                    <?php elseif ($returnStatus === 'partial'): ?>
+                                        <span class="inline-flex bg-amber-100 text-amber-700 px-2 py-0.5 rounded text-[9px] font-black border border-amber-200">PARTIALLY RETURNED</span>
+                                    <?php endif; ?>
+                                </div>
                             </td>
 
                             <!-- CREATED USER -->
@@ -712,7 +739,21 @@ function openInvoiceView(txKey) {
     // Populate Stamp (PARTIAL or PAID)
     const stampContainer = document.getElementById('inv-stamp-container');
     const isPaid = (data.balance <= 0);
-    if (isPaid) {
+    if (data.returnStatus === 'full') {
+        stampContainer.innerHTML = `
+            <div class="inline-flex items-center gap-1.5 transform -rotate-3 border-2 border-dashed border-red-500 text-red-700 bg-red-50/60 rounded-xl px-4 py-2 font-black text-xs uppercase tracking-widest shadow-2xs">
+                <i data-lucide="rotate-ccw" class="w-4 h-4"></i>
+                <span>RETURNED</span>
+            </div>
+        `;
+    } else if (data.returnStatus === 'partial') {
+        stampContainer.innerHTML = `
+            <div class="inline-flex items-center gap-1.5 transform -rotate-3 border-2 border-dashed border-amber-500 text-amber-700 bg-amber-50/60 rounded-xl px-4 py-2 font-black text-xs uppercase tracking-widest shadow-2xs">
+                <i data-lucide="rotate-ccw" class="w-4 h-4"></i>
+                <span>PARTIALLY RETURNED</span>
+            </div>
+        `;
+    } else if (isPaid) {
         stampContainer.innerHTML = `
             <div class="inline-flex items-center gap-1.5 transform -rotate-3 border-2 border-dashed border-emerald-500 text-emerald-600 bg-emerald-50/60 rounded-xl px-4 py-2 font-black text-xs uppercase tracking-widest shadow-2xs">
                 <i data-lucide="check-circle" class="w-4 h-4"></i>

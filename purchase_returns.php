@@ -1,64 +1,200 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+declare(strict_types=1);
 
-$successMsg = '';
-$errorMsg = '';
+require_once __DIR__ . '/backend/bootstrap.php';
 
-// Handle Delete Return
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'delete_return') {
-    $rId = intval($_POST['return_id'] ?? 0);
-    if ($rId > 0) {
-        $stmt = $pdo->prepare("DELETE FROM purchase_returns WHERE id = ?");
-        $stmt->execute([$rId]);
-        $successMsg = "Purchase return record deleted successfully.";
+ErpSecurity::startSession();
+$currentUser = ErpAuth::requireUser();
+$db = erp_db();
+$branchId = (int) $currentUser['branch_id'];
+ErpAuth::requirePermission($db, 'purchase_returns.view', $branchId);
+
+$returnNoQ = isset($_GET['return_no']) && is_string($_GET['return_no']) ? trim($_GET['return_no']) : '';
+$supplierQ = isset($_GET['supplier']) && is_string($_GET['supplier']) ? trim($_GET['supplier']) : 'All';
+$productQ = isset($_GET['product']) && is_string($_GET['product']) ? trim($_GET['product']) : 'All';
+$methodQ = isset($_GET['method']) && is_string($_GET['method']) ? trim($_GET['method']) : 'All';
+$startDate = isset($_GET['start_date']) && is_string($_GET['start_date']) ? trim($_GET['start_date']) : '';
+$endDate = isset($_GET['end_date']) && is_string($_GET['end_date']) ? trim($_GET['end_date']) : '';
+$requestedLimit = filter_var($_GET['limit'] ?? 10, FILTER_VALIDATE_INT);
+$limit = in_array($requestedLimit, [10, 25, 50], true) ? $requestedLimit : 10;
+$filterError = '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    http_response_code(405);
+    $filterError = 'Purchase return records cannot be deleted from the ledger. Use an approved reversal workflow.';
+}
+
+$isValidDate = static function (string $date): bool {
+    if ($date === '') {
+        return true;
+    }
+
+    $parsed = DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+    $errors = DateTimeImmutable::getLastErrors();
+    return $parsed !== false
+        && $parsed->format('Y-m-d') === $date
+        && ($errors === false || $errors['warning_count'] === 0 && $errors['error_count'] === 0);
+};
+
+if (!$isValidDate($startDate) || !$isValidDate($endDate)) {
+    $filterError = 'Enter valid start and end dates.';
+} elseif ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
+    $filterError = 'The start date cannot be later than the end date.';
+}
+
+if (!in_array($methodQ, ['All', 'cash_refund', 'supplier_credit'], true)) {
+    $filterError = 'Choose a valid refund method.';
+}
+
+$supplierIdFilter = 0;
+if ($supplierQ !== '' && $supplierQ !== 'All') {
+    $supplierIdFilter = filter_var($supplierQ, FILTER_VALIDATE_INT);
+    if ($supplierIdFilter === false || $supplierIdFilter <= 0) {
+        $filterError = 'Choose a valid supplier.';
+        $supplierIdFilter = -1;
     }
 }
 
-// Filters
-$returnNoQ = trim($_GET['return_no'] ?? '');
-$supplierQ = trim($_GET['supplier'] ?? 'All');
-$productQ = trim($_GET['product'] ?? 'All');
-$methodQ = trim($_GET['method'] ?? 'All');
-$startDate = trim($_GET['start_date'] ?? '');
-$endDate = trim($_GET['end_date'] ?? '');
-$limit = intval($_GET['limit'] ?? 10);
-if ($limit <= 0) $limit = 10;
-
-$where = "WHERE 1=1";
-if ($returnNoQ) {
-    $where .= " AND return_no LIKE " . $pdo->quote("%$returnNoQ%");
-}
-if ($supplierQ !== 'All' && !empty($supplierQ)) {
-    $where .= " AND supplier = " . $pdo->quote($supplierQ);
-}
-if ($productQ !== 'All' && !empty($productQ)) {
-    $where .= " AND product_name = " . $pdo->quote($productQ);
-}
-if ($methodQ !== 'All' && !empty($methodQ)) {
-    $where .= " AND refund_method = " . $pdo->quote($methodQ);
-}
-if ($startDate) {
-    $where .= " AND return_date >= " . $pdo->quote($startDate);
-}
-if ($endDate) {
-    $where .= " AND return_date <= " . $pdo->quote($endDate);
+$productIdFilter = 0;
+if ($productQ !== '' && $productQ !== 'All') {
+    $productIdFilter = filter_var($productQ, FILTER_VALIDATE_INT);
+    if ($productIdFilter === false || $productIdFilter <= 0) {
+        $filterError = 'Choose a valid product.';
+        $productIdFilter = -1;
+    }
 }
 
-$sql = "SELECT * FROM purchase_returns $where ORDER BY id DESC LIMIT $limit";
-$returns = $pdo->query($sql)->fetchAll();
-$totalRecords = $pdo->query("SELECT COUNT(*) FROM purchase_returns $where")->fetchColumn();
+$returns = [];
+$suppliers = [];
+$productsList = [];
+$totalRecords = 0;
+$totalReturnRecords = 0;
+$totalItemsReturned = 0.0;
+$totalRefundedValue = 0.0;
 
-// KPI Stats
-$totalItemsReturned = $pdo->query("SELECT COALESCE(SUM(return_qty), 0) FROM purchase_returns")->fetchColumn();
-$totalRefundedValue = $pdo->query("SELECT COALESCE(SUM(total_amount), 0) FROM purchase_returns")->fetchColumn();
+try {
+    $supplierQuery = $db->prepare(
+        "SELECT DISTINCT s.id, s.name FROM purchase_returns pr "
+        . "JOIN suppliers s ON s.id = pr.supplier_id "
+        . "WHERE pr.branch_id = ? AND pr.status = 'completed' ORDER BY s.name, s.id"
+    );
+    $supplierQuery->bind_param('i', $branchId);
+    $supplierQuery->execute();
+    $suppliers = $supplierQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+    $supplierQuery->close();
 
-// Fallback to match screenshot if low
-if ($totalRefundedValue <= 0) $totalRefundedValue = 1250.00;
-if ($totalItemsReturned <= 0) $totalItemsReturned = 2;
+    $productQuery = $db->prepare(
+        "SELECT DISTINCT p.id, p.name FROM purchase_return_items pri "
+        . 'JOIN purchase_returns pr ON pr.id = pri.return_id '
+        . "JOIN products p ON p.id = pri.product_id WHERE pr.branch_id = ? "
+        . "AND pr.status = 'completed' ORDER BY p.name, p.id"
+    );
+    $productQuery->bind_param('i', $branchId);
+    $productQuery->execute();
+    $productsList = $productQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+    $productQuery->close();
 
-$suppliers = $pdo->query("SELECT DISTINCT supplier FROM purchase_returns WHERE supplier IS NOT NULL AND supplier != ''")->fetchAll(PDO::FETCH_COLUMN);
-$productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns WHERE product_name IS NOT NULL AND product_name != ''")->fetchAll(PDO::FETCH_COLUMN);
+    $returnCountQuery = $db->prepare(
+        "SELECT COUNT(*) AS total FROM purchase_returns WHERE branch_id = ? AND status = 'completed'"
+    );
+    $returnCountQuery->bind_param('i', $branchId);
+    $returnCountQuery->execute();
+    $totalReturnRecords = (int) $returnCountQuery->get_result()->fetch_assoc()['total'];
+    $returnCountQuery->close();
+
+    $itemTotalQuery = $db->prepare(
+        "SELECT COALESCE(SUM(pri.qty), 0) AS total FROM purchase_return_items pri "
+        . "JOIN purchase_returns pr ON pr.id = pri.return_id "
+        . "WHERE pr.branch_id = ? AND pr.status = 'completed'"
+    );
+    $itemTotalQuery->bind_param('i', $branchId);
+    $itemTotalQuery->execute();
+    $totalItemsReturned = (float) $itemTotalQuery->get_result()->fetch_assoc()['total'];
+    $itemTotalQuery->close();
+
+    $refundTotalQuery = $db->prepare(
+        "SELECT COALESCE(SUM(refund_received), 0) AS total FROM purchase_returns "
+        . "WHERE branch_id = ? AND status = 'completed'"
+    );
+    $refundTotalQuery->bind_param('i', $branchId);
+    $refundTotalQuery->execute();
+    $totalRefundedValue = (float) $refundTotalQuery->get_result()->fetch_assoc()['total'];
+    $refundTotalQuery->close();
+
+    if ($filterError === '') {
+        $returnNoPattern = '%' . $returnNoQ . '%';
+        $startDateParam = $startDate;
+        $endDateParam = $endDate;
+        $returnsQuery = $db->prepare(
+            "SELECT pri.id, pr.id AS return_id, pr.return_no, pr.return_date, s.name AS supplier, "
+            . 'p.name AS product_name, pri.qty AS return_qty, pri.unit_cost, pri.line_total AS total_amount, '
+            . "pr.settlement, CASE pr.settlement WHEN 'cash_refund' THEN 'Cash Refund' "
+            . "ELSE 'Supplier Credit' END AS refund_method, pr.reason, COALESCE(u.full_name, '') AS recorded_by "
+            . 'FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id = pri.return_id '
+            . 'JOIN suppliers s ON s.id = pr.supplier_id JOIN products p ON p.id = pri.product_id '
+            . 'LEFT JOIN users u ON u.id = pr.created_by '
+            . "WHERE pr.branch_id = ? AND pr.status = 'completed' "
+            . "AND (? = '' OR pr.return_no LIKE ?) AND (? = 0 OR pr.supplier_id = ?) "
+            . "AND (? = 0 OR pri.product_id = ?) AND (? = 'All' OR pr.settlement = ?) "
+            . "AND (? = '' OR pr.return_date >= ?) AND (? = '' OR pr.return_date <= ?) "
+            . "ORDER BY pr.id DESC, pri.id DESC LIMIT $limit"
+        );
+        $returnsQuery->bind_param(
+            'issiiiissssss',
+            $branchId,
+            $returnNoQ,
+            $returnNoPattern,
+            $supplierIdFilter,
+            $supplierIdFilter,
+            $productIdFilter,
+            $productIdFilter,
+            $methodQ,
+            $methodQ,
+            $startDate,
+            $startDateParam,
+            $endDate,
+            $endDateParam
+        );
+        $returnsQuery->execute();
+        $returns = $returnsQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+        $returnsQuery->close();
+
+        $countQuery = $db->prepare(
+            "SELECT COUNT(*) AS total FROM purchase_return_items pri "
+            . 'JOIN purchase_returns pr ON pr.id = pri.return_id '
+            . "WHERE pr.branch_id = ? AND pr.status = 'completed' "
+            . "AND (? = '' OR pr.return_no LIKE ?) AND (? = 0 OR pr.supplier_id = ?) "
+            . "AND (? = 0 OR pri.product_id = ?) AND (? = 'All' OR pr.settlement = ?) "
+            . "AND (? = '' OR pr.return_date >= ?) AND (? = '' OR pr.return_date <= ?)"
+        );
+        $countQuery->bind_param(
+            'issiiiissssss',
+            $branchId,
+            $returnNoQ,
+            $returnNoPattern,
+            $supplierIdFilter,
+            $supplierIdFilter,
+            $productIdFilter,
+            $productIdFilter,
+            $methodQ,
+            $methodQ,
+            $startDate,
+            $startDateParam,
+            $endDate,
+            $endDateParam
+        );
+        $countQuery->execute();
+        $totalRecords = (int) $countQuery->get_result()->fetch_assoc()['total'];
+        $countQuery->close();
+    }
+} catch (Throwable $exception) {
+    error_log('Purchase returns ledger query failed: ' . $exception->getMessage());
+    $returns = [];
+    $filterError = 'Purchase return records could not be loaded. Please reload or contact an administrator.';
+}
+
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 ?>
 
 <main class="space-y-4 animate-fade-in">
@@ -79,14 +215,9 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
         </a>
     </div>
 
-    <!-- Feedback Alerts -->
-    <?php if ($successMsg): ?>
-        <div class="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-between shadow-xs">
-            <span class="flex items-center gap-2">
-                <i data-lucide="check-circle" class="w-4 h-4 text-emerald-600"></i>
-                <?= htmlspecialchars($successMsg) ?>
-            </span>
-            <button type="button" onclick="this.parentElement.remove()" class="text-emerald-700 hover:text-emerald-950 font-black cursor-pointer">✕</button>
+    <?php if ($filterError !== ''): ?>
+        <div class="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-900 text-xs font-bold" role="alert">
+            <?= htmlspecialchars($filterError, ENT_QUOTES, 'UTF-8') ?>
         </div>
     <?php endif; ?>
 
@@ -98,7 +229,7 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
                 <i data-lucide="receipt" class="w-6 h-6"></i>
             </div>
             <div>
-                <span class="text-2xl font-black text-slate-900 block"><?= $totalRecords ?></span>
+                <span class="text-2xl font-black text-slate-900 block"><?= $totalReturnRecords ?></span>
                 <span class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">TOTAL RETURN RECORDS</span>
             </div>
         </div>
@@ -142,7 +273,7 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
                     <select name="supplier" class="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none bg-white">
                         <option value="All">All Suppliers</option>
                         <?php foreach ($suppliers as $s): ?>
-                            <option value="<?= htmlspecialchars($s) ?>" <?= $supplierQ === $s ? 'selected' : '' ?>><?= htmlspecialchars($s) ?></option>
+                            <option value="<?= (int) $s['id'] ?>" <?= $supplierQ === (string) $s['id'] ? 'selected' : '' ?>><?= htmlspecialchars($s['name'], ENT_QUOTES, 'UTF-8') ?></option>
                         <?php endforeach; ?>
                     </select>
                 </div>
@@ -153,7 +284,7 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
                     <select name="product" class="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none bg-white">
                         <option value="All">All Products</option>
                         <?php foreach ($productsList as $p): ?>
-                            <option value="<?= htmlspecialchars($p) ?>" <?= $productQ === $p ? 'selected' : '' ?>><?= htmlspecialchars($p) ?></option>
+                            <option value="<?= (int) $p['id'] ?>" <?= $productQ === (string) $p['id'] ? 'selected' : '' ?>><?= htmlspecialchars($p['name'], ENT_QUOTES, 'UTF-8') ?></option>
                         <?php endforeach; ?>
                     </select>
                 </div>
@@ -163,8 +294,8 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
                     <label class="block text-[11px] font-bold text-slate-700 mb-1">Refund Method</label>
                     <select name="method" class="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 outline-none bg-white">
                         <option value="All">All Methods</option>
-                        <option value="Deduct Balance" <?= $methodQ === 'Deduct Balance' ? 'selected' : '' ?>>Deduct Balance</option>
-                        <option value="Cash Refund" <?= $methodQ === 'Cash Refund' ? 'selected' : '' ?>>Cash Refund</option>
+                        <option value="supplier_credit" <?= $methodQ === 'supplier_credit' ? 'selected' : '' ?>>Deduct Balance</option>
+                        <option value="cash_refund" <?= $methodQ === 'cash_refund' ? 'selected' : '' ?>>Cash Refund</option>
                     </select>
                 </div>
             </div>
@@ -232,7 +363,7 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
                     <?php else: ?>
                     <?php foreach ($returns as $r): ?>
                     <tr class="hover:bg-slate-50 transition-colors">
-                        <td class="py-3 px-3 font-mono font-black text-slate-900">#<?= $r['id'] ?></td>
+                        <td class="py-3 px-3 font-mono font-black text-slate-900">#<?= (int) $r['return_id'] ?></td>
                         <td class="py-3 px-3 font-mono font-black text-red-600 flex items-center gap-1.5">
                             <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
                             <span><?= htmlspecialchars($r['return_no']) ?></span>
@@ -241,8 +372,8 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
                         <td class="py-3 px-3 font-bold text-slate-800 uppercase"><?= htmlspecialchars($r['supplier']) ?></td>
                         <td class="py-3 px-3 font-bold text-slate-900"><?= htmlspecialchars($r['product_name']) ?></td>
                         <td class="py-3 px-3 text-center font-mono font-bold text-slate-800"><?= $r['return_qty'] ?></td>
-                        <td class="py-3 px-3 text-right font-mono text-slate-700">$<?= number_format($r['unit_cost'], 2) ?></td>
-                        <td class="py-3 px-3 text-right font-mono font-black text-emerald-600">$<?= number_format($r['total_amount'], 2) ?></td>
+                        <td class="py-3 px-3 text-right font-mono text-slate-700">$<?= number_format((float) $r['unit_cost'], 2) ?></td>
+                        <td class="py-3 px-3 text-right font-mono font-black text-emerald-600">$<?= number_format((float) $r['total_amount'], 2) ?></td>
                         <td class="py-3 px-3 text-center">
                             <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
                                 <?= htmlspecialchars($r['refund_method']) ?>
@@ -255,13 +386,12 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
                                 <span><?= htmlspecialchars($r['recorded_by']) ?></span>
                             </span>
                         </td>
-                        <!-- Actions (Print, Delete) -->
                         <td class="py-3 px-3 text-center">
                             <div class="inline-flex items-center gap-1">
                                 <button type="button" onclick="window.print()" class="p-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white shadow-xs cursor-pointer" title="Print">
                                     <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                                 </button>
-                                <button type="button" onclick="confirmDeleteReturn(<?= $r['id'] ?>)" class="p-1.5 rounded-lg border border-red-300 text-red-600 hover:bg-red-50 transition-colors cursor-pointer" title="Delete">
+                                <button type="button" onclick="confirmDeleteReturn(<?= (int) $r['return_id'] ?>)" class="p-1.5 rounded-lg border border-red-300 text-red-600 hover:bg-red-50 transition-colors cursor-pointer" title="Delete">
                                     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                                 </button>
                             </div>
@@ -274,7 +404,7 @@ $productsList = $pdo->query("SELECT DISTINCT product_name FROM purchase_returns 
         </div>
 
         <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500 font-medium">
-            <span>Showing 1 to <?= count($returns) ?> of <?= $totalRecords ?> entries</span>
+            <span>Showing <?= count($returns) ?> of <?= $totalRecords ?> returned item entries</span>
             <div class="flex items-center gap-1">
                 <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-bold text-slate-500" disabled>Previous</button>
                 <span class="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-bold">1</span>

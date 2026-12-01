@@ -34,11 +34,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_service'])) {
         $errorMsg = "Fadlan geli magaca adeegga dayactirka (Service Name is required).";
     } else {
         if ($serviceId > 0) {
-            $stmt = $pdo->prepare("UPDATE repair_services SET name = ?, labor_cost = ?, description = ? WHERE id = ?");
+            $stmt = $pdo->prepare("UPDATE repair_services SET name = ?, default_labor_price = ?, description = ? WHERE id = ?");
             $stmt->execute([$name, $laborCost, $description, $serviceId]);
             safeRedirect("repair_services.php?updated=1");
         } else {
-            $stmt = $pdo->prepare("INSERT INTO repair_services (name, labor_cost, description) VALUES (?, ?, ?)");
+            $stmt = $pdo->prepare("INSERT INTO repair_services (name, default_labor_price, description) VALUES (?, ?, ?)");
             $stmt->execute([$name, $laborCost, $description]);
             safeRedirect("repair_services.php?created=1");
         }
@@ -51,8 +51,8 @@ if (isset($_GET['deleted'])) $successMsg = "Adeegga waa la tirtiray (Service del
 
 // Fetch Services with repair job count
 $query = "
-    SELECT s.*, 
-    (SELECT COUNT(*) FROM repair_jobs j WHERE j.service_id = s.id OR LOWER(j.service_name) = LOWER(s.name)) AS total_repairs
+    SELECT s.*, s.default_labor_price AS labor_cost,
+    (SELECT COUNT(*) FROM repair_jobs j WHERE j.repair_service_id = s.id) AS total_repairs
     FROM repair_services s
     ORDER BY s.id ASC
 ";
