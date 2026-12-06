@@ -33,18 +33,34 @@ function emptyChannelMap(): array {
 }
 
 // ── 1. Determine available system date bounds ───────────────────────────────
-$dateBoundsSql = "
-    SELECT MIN(d) AS min_d, MAX(d) AS max_d FROM (
-        SELECT DATE(COALESCE(sale_date, DATE(created_at))) AS d FROM sales
-        UNION ALL
-        SELECT DATE(COALESCE(intake_date, DATE(created_at))) AS d FROM repair_jobs
-        UNION ALL
-        SELECT DATE(COALESCE(purchase_date, DATE(created_at))) AS d FROM purchases
-        UNION ALL
-        SELECT DATE(paid_at) AS d FROM payments
-    ) AS all_dates
-    WHERE d IS NOT NULL
-";
+$isErp = defined('DB_NAME') && DB_NAME === 'erp';
+if ($isErp) {
+    $dateBoundsSql = "
+        SELECT MIN(d) AS min_d, MAX(d) AS max_d FROM (
+            SELECT DATE(sale_date) AS d FROM sales WHERE status != 'cancelled'
+            UNION ALL
+            SELECT DATE(intake_date) AS d FROM repair_jobs WHERE status != 'cancelled'
+            UNION ALL
+            SELECT DATE(purchase_date) AS d FROM purchases WHERE status != 'cancelled'
+            UNION ALL
+            SELECT DATE(payment_date) AS d FROM customer_payments WHERE status = 'posted'
+        ) AS all_dates
+        WHERE d IS NOT NULL
+    ";
+} else {
+    $dateBoundsSql = "
+        SELECT MIN(d) AS min_d, MAX(d) AS max_d FROM (
+            SELECT DATE(COALESCE(sale_date, DATE(created_at))) AS d FROM sales
+            UNION ALL
+            SELECT DATE(COALESCE(intake_date, DATE(created_at))) AS d FROM repair_jobs
+            UNION ALL
+            SELECT DATE(COALESCE(purchase_date, DATE(created_at))) AS d FROM purchases
+            UNION ALL
+            SELECT DATE(paid_at) AS d FROM payments
+        ) AS all_dates
+        WHERE d IS NOT NULL
+    ";
+}
 $boundsRow = $pdo->query($dateBoundsSql)->fetch(PDO::FETCH_ASSOC);
 $minAvailableDate = $boundsRow['min_d'] ?: date('Y-m-d');
 $maxAvailableDate = $boundsRow['max_d'] ?: date('Y-m-d');
@@ -93,185 +109,423 @@ $bankInflowPeriod   = 0.00;
 $bankOutflowPeriod  = 0.00;
 $bankCurrentBalance = 0.00;
 
+$periodOtherExpenses = 0.00;
 if ($isFiltered) {
     $isAllBranches = ($currentBranch === 'All Branches');
 
-    // A. Sales Revenue & Product COGS (exclude returned items)
-    $siBranch = $isAllBranches ? '1=1' : 'si.branch = ?';
-    $siParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
-    $siStmt = $pdo->prepare("
-        SELECT
-            COALESCE(SUM(CASE WHEN si.total_price > 0 THEN si.total_price ELSE si.qty * COALESCE(NULLIF(si.sold_price,0), si.unit_price) END), 0) AS rev,
-            COALESCE(SUM(si.qty * COALESCE(NULLIF(si.last_price,0), NULLIF(si.wholesale_price,0), NULLIF(p.last_price,0), NULLIF(p.wholesale_price,0), 0)), 0) AS cogs,
-            COUNT(*) AS cnt
-        FROM sale_items si
-        LEFT JOIN sales s ON (si.sale_id = s.id OR (si.sale_id IS NULL AND (si.transaction_id = s.invoice_number OR REPLACE(si.transaction_id, '#', '') = REPLACE(s.invoice_number, '#', ''))))
-        LEFT JOIN products p ON (p.id = si.product_id OR (si.product_id IS NULL AND LOWER(TRIM(p.name)) = LOWER(TRIM(si.product_name))))
-        WHERE $siBranch
-          AND COALESCE(si.sale_type, 'Retail') != 'Returned'
-          AND DATE(COALESCE(s.sale_date, si.created_at, s.created_at)) BETWEEN ? AND ?
-    ");
-    $siStmt->execute($siParams);
-    $siRow = $siStmt->fetch(PDO::FETCH_ASSOC);
-    $salesRevenue = floatval($siRow['rev'] ?? 0);
-    $salesCogs    = floatval($siRow['cogs'] ?? 0);
-    $totalRecordsFound += intval($siRow['cnt'] ?? 0);
+    if ($isErp) {
+        $bJoinCond = $isAllBranches ? '1=1' : 'b.name = ?';
+        $bParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
 
-    // B. Sales Discounts, Period Dues & Payment Methods
-    $sBranch = $isAllBranches ? '1=1' : 's.branch = ?';
-    $sParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
-    $sStmt = $pdo->prepare("
-        SELECT s.discount, s.total_sale, s.paid_amount, s.payment_method
-        FROM sales s
-        WHERE $sBranch
-          AND DATE(COALESCE(s.sale_date, DATE(s.created_at))) BETWEEN ? AND ?
-    ");
-    $sStmt->execute($sParams);
-    foreach ($sStmt->fetchAll(PDO::FETCH_ASSOC) as $sRow) {
-        $totalRecordsFound++;
-        $tot  = floatval($sRow['total_sale']);
-        $paid = floatval($sRow['paid_amount']);
-        $due  = max(0.0, $tot - $paid);
+        // A. Sales Revenue & Product COGS (exclude cancelled & returned qtys)
+        $siStmt = $pdo->prepare("
+            SELECT
+                COALESCE(SUM(GREATEST(0, si.qty - si.returned_qty) * si.unit_price), 0) AS rev,
+                COALESCE(SUM(GREATEST(0, si.qty - si.returned_qty) * COALESCE(NULLIF(si.unit_cost, 0), NULLIF(p.last_cost, 0), 0)), 0) AS cogs,
+                COUNT(*) AS cnt
+            FROM sale_items si
+            INNER JOIN sales s ON s.id = si.sale_id
+            LEFT JOIN branches b ON b.id = s.branch_id
+            LEFT JOIN products p ON p.id = si.product_id
+            WHERE $bJoinCond
+              AND s.status != 'cancelled'
+              AND (si.qty - si.returned_qty) > 0
+              AND DATE(s.sale_date) BETWEEN ? AND ?
+        ");
+        $siStmt->execute($bParams);
+        $siRow = $siStmt->fetch(PDO::FETCH_ASSOC);
+        $salesRevenue = floatval($siRow['rev'] ?? 0);
+        $salesCogs    = floatval($siRow['cogs'] ?? 0);
+        $totalRecordsFound += intval($siRow['cnt'] ?? 0);
 
-        $salesDiscounts += floatval($sRow['discount']);
-        $salesDuePeriod += $due;
-
-        if ($paid > 0) {
-            $ch = normalizeReportChannel($sRow['payment_method'] ?? '');
-            $salesChannels[$ch] += $paid;
-            if ($ch === 'Bank Account') $bankInflowPeriod += $paid;
+        // B. Sales Discounts, Period Dues & Payment Methods
+        $sStmt = $pdo->prepare("
+            SELECT s.discount_amount, s.net_total, s.paid_amount, s.balance_amount
+            FROM sales s
+            LEFT JOIN branches b ON b.id = s.branch_id
+            WHERE $bJoinCond
+              AND s.status != 'cancelled'
+              AND DATE(s.sale_date) BETWEEN ? AND ?
+        ");
+        $sStmt->execute($bParams);
+        foreach ($sStmt->fetchAll(PDO::FETCH_ASSOC) as $sRow) {
+            $totalRecordsFound++;
+            $due = max(0.0, floatval($sRow['balance_amount']));
+            $salesDiscounts += floatval($sRow['discount_amount']);
+            $salesDuePeriod += $due;
+            if ($due > 0.001) {
+                $salesChannels['Credit on Book'] += $due;
+            }
         }
-        if ($due > 0.001) {
-            $salesChannels['Credit on Book'] += $due;
+        $spPayStmt = $pdo->prepare("
+            SELECT cp.amount, COALESCE(pm.name, 'Cash On Hand') AS payment_method
+            FROM customer_payments cp
+            INNER JOIN sales s ON s.id = cp.sale_id
+            LEFT JOIN branches b ON b.id = s.branch_id
+            LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
+            WHERE cp.status = 'posted'
+              AND cp.direction = 'in'
+              AND cp.purpose = 'sale'
+              AND s.status != 'cancelled'
+              AND $bJoinCond
+              AND DATE(s.sale_date) BETWEEN ? AND ?
+        ");
+        $spPayStmt->execute($bParams);
+        foreach ($spPayStmt->fetchAll(PDO::FETCH_ASSOC) as $cpRow) {
+            $amt = floatval($cpRow['amount']);
+            if ($amt > 0) {
+                $ch = normalizeReportChannel($cpRow['payment_method'] ?? '');
+                $salesChannels[$ch] += $amt;
+                if ($ch === 'Bank Account') $bankInflowPeriod += $amt;
+            }
         }
+
+        // C. Repair Jobs Revenue, Technician Costs, Period Dues & Payment Methods
+        $rStmt = $pdo->prepare("
+            SELECT
+                r.id,
+                r.service_price,
+                r.technician_cost,
+                r.discount_amount,
+                COALESCE(SUM(CASE WHEN rjp.status = 'attached' AND rjp.charge_mode = 'billed' THEN rjp.line_total ELSE 0 END), 0) AS parts_cost,
+                COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted' AND cp.direction = 'in'), 0) AS paid_amount
+            FROM repair_jobs r
+            LEFT JOIN branches b ON b.id = r.branch_id
+            LEFT JOIN repair_job_parts rjp ON rjp.repair_job_id = r.id
+            WHERE r.status != 'cancelled'
+              AND $bJoinCond
+              AND DATE(r.intake_date) BETWEEN ? AND ?
+            GROUP BY r.id, r.service_price, r.technician_cost, r.discount_amount
+        ");
+        $rStmt->execute($bParams);
+        foreach ($rStmt->fetchAll(PDO::FETCH_ASSOC) as $rRow) {
+            $totalRecordsFound++;
+            $tot  = max(0.0, floatval($rRow['service_price']) + floatval($rRow['parts_cost']) - floatval($rRow['discount_amount']));
+            $paid = floatval($rRow['paid_amount']);
+            $due  = max(0.0, $tot - $paid);
+
+            $repairServiceRevenue += floatval($rRow['service_price']);
+            $repairPartsRevenue   += floatval($rRow['parts_cost']);
+            $repairTechCost       += floatval($rRow['technician_cost']);
+            $repairDiscounts      += floatval($rRow['discount_amount']);
+            $repairDuePeriod      += $due;
+
+            if ($due > 0.001) {
+                $repairChannels['Credit on Book'] += $due;
+            }
+        }
+        $rpPayStmt = $pdo->prepare("
+            SELECT cp.amount, COALESCE(pm.name, 'Cash On Hand') AS payment_method
+            FROM customer_payments cp
+            INNER JOIN repair_jobs r ON r.id = cp.repair_job_id
+            LEFT JOIN branches b ON b.id = r.branch_id
+            LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
+            WHERE cp.status = 'posted'
+              AND cp.direction = 'in'
+              AND r.status != 'cancelled'
+              AND $bJoinCond
+              AND DATE(r.intake_date) BETWEEN ? AND ?
+        ");
+        $rpPayStmt->execute($bParams);
+        foreach ($rpPayStmt->fetchAll(PDO::FETCH_ASSOC) as $rpPay) {
+            $amt = floatval($rpPay['amount']);
+            if ($amt > 0) {
+                $ch = normalizeReportChannel($rpPay['payment_method'] ?? '');
+                $repairChannels[$ch] += $amt;
+                if ($ch === 'Bank Account') $bankInflowPeriod += $amt;
+            }
+        }
+
+        // D. Repair Spare Parts COGS
+        $rpStmt = $pdo->prepare("
+            SELECT COALESCE(SUM(rjp.qty * COALESCE(NULLIF(rjp.unit_cost, 0), NULLIF(p.last_cost, 0), 0)), 0) AS parts_cogs
+            FROM repair_job_parts rjp
+            INNER JOIN repair_jobs r ON r.id = rjp.repair_job_id
+            LEFT JOIN branches b ON b.id = r.branch_id
+            LEFT JOIN products p ON p.id = rjp.product_id
+            WHERE r.status != 'cancelled'
+              AND rjp.status = 'attached'
+              AND $bJoinCond
+              AND DATE(r.intake_date) BETWEEN ? AND ?
+        ");
+        $rpStmt->execute($bParams);
+        $repairPartsCogs = floatval($rpStmt->fetchColumn() ?: 0);
+
+        // E. Credit Collections (customer_payments)
+        $payStmt = $pdo->prepare("
+            SELECT cp.amount, COALESCE(pm.name, 'Cash On Hand') AS payment_method
+            FROM customer_payments cp
+            LEFT JOIN branches b ON b.id = cp.branch_id
+            LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
+            WHERE cp.status = 'posted'
+              AND cp.direction = 'in'
+              AND cp.purpose = 'debt_collection'
+              AND $bJoinCond
+              AND DATE(cp.payment_date) BETWEEN ? AND ?
+        ");
+        $payStmt->execute($bParams);
+        foreach ($payStmt->fetchAll(PDO::FETCH_ASSOC) as $pRow) {
+            $totalRecordsFound++;
+            $amt = floatval($pRow['amount']);
+            $ch  = normalizeReportChannel($pRow['payment_method'] ?? '');
+            $collectionChannels[$ch] += $amt;
+            if ($ch === 'Bank Account') $bankInflowPeriod += $amt;
+        }
+
+        // F. Purchases / Supplier Period Dues
+        $purStmt = $pdo->prepare("
+            SELECT pu.net_total, pu.paid_amount, pu.balance_amount
+            FROM purchases pu
+            LEFT JOIN branches b ON b.id = pu.branch_id
+            WHERE pu.status != 'cancelled'
+              AND $bJoinCond
+              AND DATE(pu.purchase_date) BETWEEN ? AND ?
+        ");
+        $purStmt->execute($bParams);
+        foreach ($purStmt->fetchAll(PDO::FETCH_ASSOC) as $purRow) {
+            $totalRecordsFound++;
+            $periodNetPurchases  += floatval($purRow['net_total']);
+            $periodPaidPurchases += floatval($purRow['paid_amount']);
+            $periodSupplierDue   += floatval($purRow['balance_amount']);
+        }
+        $supBankOut = $pdo->prepare("
+            SELECT COALESCE(SUM(sp.amount), 0)
+            FROM supplier_payments sp
+            LEFT JOIN branches b ON b.id = sp.branch_id
+            LEFT JOIN payment_methods pm ON pm.id = sp.payment_method_id
+            WHERE sp.status = 'posted'
+              AND $bJoinCond
+              AND sp.payment_date BETWEEN ? AND ?
+              AND LOWER(COALESCE(pm.name, '')) LIKE '%bank%'
+        ");
+        $supBankOut->execute($bParams);
+        $bankOutflowPeriod += floatval($supBankOut->fetchColumn() ?: 0);
+
+        // G. Liabilities & Operating Expenses
+        $liabBranch = $isAllBranches ? '1=1' : 'branch = ?';
+        $liabParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
+        $liabStmt = $pdo->prepare("
+            SELECT paid_amount, payment_account
+            FROM liabilities
+            WHERE $liabBranch
+              AND transaction_type = 'Debit'
+              AND payment_date BETWEEN ? AND ?
+        ");
+        $liabStmt->execute($liabParams);
+        foreach ($liabStmt->fetchAll(PDO::FETCH_ASSOC) as $lRow) {
+            $paidL = floatval($lRow['paid_amount']);
+            if ($paidL > 0 && normalizeReportChannel($lRow['payment_account'] ?? '') === 'Bank Account') {
+                $bankOutflowPeriod += $paidL;
+            }
+        }
+        $expStmt = $pdo->prepare("
+            SELECT COALESCE(SUM(e.amount), 0)
+            FROM expenses e
+            LEFT JOIN branches b ON b.id = e.branch_id
+            WHERE e.status = 'posted'
+              AND $bJoinCond
+              AND e.expense_date BETWEEN ? AND ?
+        ");
+        $expStmt->execute($bParams);
+        $periodOtherExpenses = floatval($expStmt->fetchColumn() ?: 0);
+
+        // H. Cumulative All-Time Customer & Supplier Balances + Bank Net Balance
+        $custLedger = floatval($pdo->query("SELECT COALESCE(SUM(current_balance), 0) FROM customers WHERE deleted_at IS NULL")->fetchColumn() ?: 0);
+        $allSalesDue = floatval($pdo->query("SELECT COALESCE(SUM(GREATEST(0, balance_amount)), 0) FROM sales WHERE status != 'cancelled'")->fetchColumn() ?: 0);
+        $allRepDue = floatval($pdo->query("
+            SELECT COALESCE(SUM(GREATEST(0,
+                r.service_price + COALESCE((SELECT SUM(rjp.line_total) FROM repair_job_parts rjp WHERE rjp.repair_job_id = r.id AND rjp.status = 'attached' AND rjp.charge_mode = 'billed'), 0)
+                - r.discount_amount
+                - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted' AND cp.direction = 'in'), 0)
+            )), 0)
+            FROM repair_jobs r
+            WHERE r.status != 'cancelled'
+        ")->fetchColumn() ?: 0);
+        $allCustomersDue = max($custLedger, $allSalesDue + $allRepDue);
+
+        $supLedger = floatval($pdo->query("SELECT COALESCE(SUM(current_balance), 0) FROM suppliers WHERE deleted_at IS NULL")->fetchColumn() ?: 0);
+        $allPurDue = floatval($pdo->query("SELECT COALESCE(SUM(balance_amount), 0) FROM purchases WHERE status != 'cancelled'")->fetchColumn() ?: 0);
+        $allSuppliersDue = max($supLedger, $allPurDue);
+
+        $bankCurrentBalance = floatval($pdo->query("SELECT COALESCE(SUM(current_balance), 0) FROM financial_accounts WHERE account_type = 'bank' AND status = 'active'")->fetchColumn() ?: 0);
+    } else {
+        // A. Sales Revenue & Product COGS (exclude returned items)
+        $siBranch = $isAllBranches ? '1=1' : 'si.branch = ?';
+        $siParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
+        $siStmt = $pdo->prepare("
+            SELECT
+                COALESCE(SUM(CASE WHEN si.total_price > 0 THEN si.total_price ELSE si.qty * COALESCE(NULLIF(si.sold_price,0), si.unit_price) END), 0) AS rev,
+                COALESCE(SUM(si.qty * COALESCE(NULLIF(si.last_price,0), NULLIF(si.wholesale_price,0), NULLIF(p.last_price,0), NULLIF(p.wholesale_price,0), 0)), 0) AS cogs,
+                COUNT(*) AS cnt
+            FROM sale_items si
+            LEFT JOIN sales s ON (si.sale_id = s.id OR (si.sale_id IS NULL AND (si.transaction_id = s.invoice_number OR REPLACE(si.transaction_id, '#', '') = REPLACE(s.invoice_number, '#', ''))))
+            LEFT JOIN products p ON (p.id = si.product_id OR (si.product_id IS NULL AND LOWER(TRIM(p.name)) = LOWER(TRIM(si.product_name))))
+            WHERE $siBranch
+              AND COALESCE(si.sale_type, 'Retail') != 'Returned'
+              AND DATE(COALESCE(s.sale_date, si.created_at, s.created_at)) BETWEEN ? AND ?
+        ");
+        $siStmt->execute($siParams);
+        $siRow = $siStmt->fetch(PDO::FETCH_ASSOC);
+        $salesRevenue = floatval($siRow['rev'] ?? 0);
+        $salesCogs    = floatval($siRow['cogs'] ?? 0);
+        $totalRecordsFound += intval($siRow['cnt'] ?? 0);
+
+        // B. Sales Discounts, Period Dues & Payment Methods
+        $sBranch = $isAllBranches ? '1=1' : 's.branch = ?';
+        $sParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
+        $sStmt = $pdo->prepare("
+            SELECT s.discount, s.total_sale, s.paid_amount, s.payment_method
+            FROM sales s
+            WHERE $sBranch
+              AND DATE(COALESCE(s.sale_date, DATE(s.created_at))) BETWEEN ? AND ?
+        ");
+        $sStmt->execute($sParams);
+        foreach ($sStmt->fetchAll(PDO::FETCH_ASSOC) as $sRow) {
+            $totalRecordsFound++;
+            $tot  = floatval($sRow['total_sale']);
+            $paid = floatval($sRow['paid_amount']);
+            $due  = max(0.0, $tot - $paid);
+
+            $salesDiscounts += floatval($sRow['discount']);
+            $salesDuePeriod += $due;
+
+            if ($paid > 0) {
+                $ch = normalizeReportChannel($sRow['payment_method'] ?? '');
+                $salesChannels[$ch] += $paid;
+                if ($ch === 'Bank Account') $bankInflowPeriod += $paid;
+            }
+            if ($due > 0.001) {
+                $salesChannels['Credit on Book'] += $due;
+            }
+        }
+
+        // C. Repair Jobs Revenue, Technician Costs, Period Dues & Payment Methods
+        $rBranch = $isAllBranches ? '1=1' : 'r.branch = ?';
+        $rParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
+        $rStmt = $pdo->prepare("
+            SELECT r.service_cost, r.parts_cost, r.technician_cost, r.discount, r.total_amount, r.paid_amount, r.payment_method
+            FROM repair_jobs r
+            WHERE r.status != 'Cancelled'
+              AND $rBranch
+              AND DATE(COALESCE(r.intake_date, DATE(r.created_at))) BETWEEN ? AND ?
+        ");
+        $rStmt->execute($rParams);
+        foreach ($rStmt->fetchAll(PDO::FETCH_ASSOC) as $rRow) {
+            $totalRecordsFound++;
+            $tot  = floatval($rRow['total_amount']);
+            $paid = floatval($rRow['paid_amount']);
+            $due  = max(0.0, $tot - $paid);
+
+            $repairServiceRevenue += floatval($rRow['service_cost']);
+            $repairPartsRevenue   += floatval($rRow['parts_cost']);
+            $repairTechCost       += floatval($rRow['technician_cost']);
+            $repairDiscounts      += floatval($rRow['discount']);
+            $repairDuePeriod      += $due;
+
+            if ($paid > 0) {
+                $ch = normalizeReportChannel($rRow['payment_method'] ?? '');
+                $repairChannels[$ch] += $paid;
+                if ($ch === 'Bank Account') $bankInflowPeriod += $paid;
+            }
+            if ($due > 0.001) {
+                $repairChannels['Credit on Book'] += $due;
+            }
+        }
+
+        // D. Repair Spare Parts COGS
+        $rpStmt = $pdo->prepare("
+            SELECT COALESCE(SUM(rjp.qty * COALESCE(NULLIF(p.last_price,0), NULLIF(p.wholesale_price,0), 0)), 0) AS parts_cogs
+            FROM repair_job_parts rjp
+            INNER JOIN repair_jobs r ON r.id = rjp.repair_id
+            LEFT JOIN products p ON (p.id = rjp.product_id OR (rjp.product_id IS NULL AND LOWER(TRIM(p.name)) = LOWER(TRIM(rjp.part_name))))
+            WHERE r.status != 'Cancelled'
+              AND $rBranch
+              AND DATE(COALESCE(r.intake_date, DATE(r.created_at))) BETWEEN ? AND ?
+        ");
+        $rpStmt->execute($rParams);
+        $repairPartsCogs = floatval($rpStmt->fetchColumn() ?: 0);
+
+        // E. Credit Collections (payments table)
+        $payBranch = $isAllBranches ? '1=1' : 'department = ?';
+        $payParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
+        $payStmt = $pdo->prepare("
+            SELECT amount, payment_method
+            FROM payments
+            WHERE $payBranch
+              AND DATE(paid_at) BETWEEN ? AND ?
+        ");
+        $payStmt->execute($payParams);
+        foreach ($payStmt->fetchAll(PDO::FETCH_ASSOC) as $pRow) {
+            $totalRecordsFound++;
+            $amt = floatval($pRow['amount']);
+            $ch  = normalizeReportChannel($pRow['payment_method'] ?? '');
+            $collectionChannels[$ch] += $amt;
+            if ($ch === 'Bank Account') $bankInflowPeriod += $amt;
+        }
+
+        // F. Purchases / Supplier Period Dues
+        $purBranch = $isAllBranches ? '1=1' : 'warehouse = ?';
+        $purParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
+        $purStmt = $pdo->prepare("
+            SELECT net_price, paid_amount, balance, payment_method
+            FROM purchases
+            WHERE $purBranch
+              AND DATE(COALESCE(purchase_date, DATE(created_at))) BETWEEN ? AND ?
+        ");
+        $purStmt->execute($purParams);
+        foreach ($purStmt->fetchAll(PDO::FETCH_ASSOC) as $purRow) {
+            $totalRecordsFound++;
+            $periodNetPurchases  += floatval($purRow['net_price']);
+            $paidP                = floatval($purRow['paid_amount']);
+            $periodPaidPurchases += $paidP;
+            $periodSupplierDue   += floatval($purRow['balance']);
+            if ($paidP > 0 && normalizeReportChannel($purRow['payment_method'] ?? '') === 'Bank Account') {
+                $bankOutflowPeriod += $paidP;
+            }
+        }
+
+        // G. Liabilities paid via Bank Account in period (outflow)
+        $liabBranch = $isAllBranches ? '1=1' : 'branch = ?';
+        $liabParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
+        $liabStmt = $pdo->prepare("
+            SELECT paid_amount, payment_account
+            FROM liabilities
+            WHERE $liabBranch
+              AND transaction_type = 'Debit'
+              AND payment_date BETWEEN ? AND ?
+        ");
+        $liabStmt->execute($liabParams);
+        foreach ($liabStmt->fetchAll(PDO::FETCH_ASSOC) as $lRow) {
+            $paidL = floatval($lRow['paid_amount']);
+            if ($paidL > 0 && normalizeReportChannel($lRow['payment_account'] ?? '') === 'Bank Account') {
+                $bankOutflowPeriod += $paidL;
+            }
+        }
+
+        // H. Cumulative All-Time Customer & Supplier Balances + All-Time Bank Net Balance
+        $custLedger = floatval($pdo->query("SELECT COALESCE(SUM(balance), 0) FROM customers")->fetchColumn() ?: 0);
+        $allSalesDue = floatval($pdo->query("SELECT COALESCE(SUM(GREATEST(0, total_sale - paid_amount)), 0) FROM sales")->fetchColumn() ?: 0);
+        $allRepDue   = floatval($pdo->query("SELECT COALESCE(SUM(GREATEST(0, total_amount - paid_amount)), 0) FROM repair_jobs WHERE status != 'Cancelled'")->fetchColumn() ?: 0);
+        $allCustomersDue = max($custLedger, $allSalesDue + $allRepDue);
+
+        $supLedger   = floatval($pdo->query("SELECT COALESCE(SUM(balance), 0) FROM suppliers")->fetchColumn() ?: 0);
+        $allPurDue   = floatval($pdo->query("SELECT COALESCE(SUM(balance), 0) FROM purchases")->fetchColumn() ?: 0);
+        $allSuppliersDue = max($supLedger, $allPurDue);
+
+        // All-time bank balance across Bank Account / Bank Transfer transactions
+        $bankInAll = floatval($pdo->query("
+            SELECT
+                (SELECT COALESCE(SUM(paid_amount), 0) FROM sales WHERE LOWER(payment_method) LIKE '%bank%')
+              + (SELECT COALESCE(SUM(paid_amount), 0) FROM repair_jobs WHERE status != 'Cancelled' AND LOWER(payment_method) LIKE '%bank%')
+              + (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE LOWER(payment_method) LIKE '%bank%')
+        ")->fetchColumn() ?: 0);
+        $bankOutAll = floatval($pdo->query("
+            SELECT
+                (SELECT COALESCE(SUM(paid_amount), 0) FROM purchases WHERE LOWER(payment_method) LIKE '%bank%')
+              + (SELECT COALESCE(SUM(paid_amount), 0) FROM liabilities WHERE transaction_type = 'Debit' AND LOWER(payment_account) LIKE '%bank%')
+        ")->fetchColumn() ?: 0);
+        $bankCurrentBalance = $bankInAll - $bankOutAll;
     }
-
-    // C. Repair Jobs Revenue, Technician Costs, Period Dues & Payment Methods
-    $rBranch = $isAllBranches ? '1=1' : 'r.branch = ?';
-    $rParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
-    $rStmt = $pdo->prepare("
-        SELECT r.service_cost, r.parts_cost, r.technician_cost, r.discount, r.total_amount, r.paid_amount, r.payment_method
-        FROM repair_jobs r
-        WHERE r.status != 'Cancelled'
-          AND $rBranch
-          AND DATE(COALESCE(r.intake_date, DATE(r.created_at))) BETWEEN ? AND ?
-    ");
-    $rStmt->execute($rParams);
-    foreach ($rStmt->fetchAll(PDO::FETCH_ASSOC) as $rRow) {
-        $totalRecordsFound++;
-        $tot  = floatval($rRow['total_amount']);
-        $paid = floatval($rRow['paid_amount']);
-        $due  = max(0.0, $tot - $paid);
-
-        $repairServiceRevenue += floatval($rRow['service_cost']);
-        $repairPartsRevenue   += floatval($rRow['parts_cost']);
-        $repairTechCost       += floatval($rRow['technician_cost']);
-        $repairDiscounts      += floatval($rRow['discount']);
-        $repairDuePeriod      += $due;
-
-        if ($paid > 0) {
-            $ch = normalizeReportChannel($rRow['payment_method'] ?? '');
-            $repairChannels[$ch] += $paid;
-            if ($ch === 'Bank Account') $bankInflowPeriod += $paid;
-        }
-        if ($due > 0.001) {
-            $repairChannels['Credit on Book'] += $due;
-        }
-    }
-
-    // D. Repair Spare Parts COGS
-    $rpStmt = $pdo->prepare("
-        SELECT COALESCE(SUM(rjp.qty * COALESCE(NULLIF(p.last_price,0), NULLIF(p.wholesale_price,0), 0)), 0) AS parts_cogs
-        FROM repair_job_parts rjp
-        INNER JOIN repair_jobs r ON r.id = rjp.repair_id
-        LEFT JOIN products p ON (p.id = rjp.product_id OR (rjp.product_id IS NULL AND LOWER(TRIM(p.name)) = LOWER(TRIM(rjp.part_name))))
-        WHERE r.status != 'Cancelled'
-          AND $rBranch
-          AND DATE(COALESCE(r.intake_date, DATE(r.created_at))) BETWEEN ? AND ?
-    ");
-    $rpStmt->execute($rParams);
-    $repairPartsCogs = floatval($rpStmt->fetchColumn() ?: 0);
-
-    // E. Credit Collections (payments table)
-    $payBranch = $isAllBranches ? '1=1' : 'department = ?';
-    $payParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
-    $payStmt = $pdo->prepare("
-        SELECT amount, payment_method
-        FROM payments
-        WHERE $payBranch
-          AND DATE(paid_at) BETWEEN ? AND ?
-    ");
-    $payStmt->execute($payParams);
-    foreach ($payStmt->fetchAll(PDO::FETCH_ASSOC) as $pRow) {
-        $totalRecordsFound++;
-        $amt = floatval($pRow['amount']);
-        $ch  = normalizeReportChannel($pRow['payment_method'] ?? '');
-        $collectionChannels[$ch] += $amt;
-        if ($ch === 'Bank Account') $bankInflowPeriod += $amt;
-    }
-
-    // F. Purchases / Supplier Period Dues
-    $purBranch = $isAllBranches ? '1=1' : 'warehouse = ?';
-    $purParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
-    $purStmt = $pdo->prepare("
-        SELECT net_price, paid_amount, balance, payment_method
-        FROM purchases
-        WHERE $purBranch
-          AND DATE(COALESCE(purchase_date, DATE(created_at))) BETWEEN ? AND ?
-    ");
-    $purStmt->execute($purParams);
-    foreach ($purStmt->fetchAll(PDO::FETCH_ASSOC) as $purRow) {
-        $totalRecordsFound++;
-        $periodNetPurchases  += floatval($purRow['net_price']);
-        $paidP                = floatval($purRow['paid_amount']);
-        $periodPaidPurchases += $paidP;
-        $periodSupplierDue   += floatval($purRow['balance']);
-        if ($paidP > 0 && normalizeReportChannel($purRow['payment_method'] ?? '') === 'Bank Account') {
-            $bankOutflowPeriod += $paidP;
-        }
-    }
-
-    // G. Liabilities paid via Bank Account in period (outflow)
-    $liabBranch = $isAllBranches ? '1=1' : 'branch = ?';
-    $liabParams = $isAllBranches ? [$startDate, $endDate] : [$currentBranch, $startDate, $endDate];
-    $liabStmt = $pdo->prepare("
-        SELECT paid_amount, payment_account
-        FROM liabilities
-        WHERE $liabBranch
-          AND transaction_type = 'Debit'
-          AND payment_date BETWEEN ? AND ?
-    ");
-    $liabStmt->execute($liabParams);
-    foreach ($liabStmt->fetchAll(PDO::FETCH_ASSOC) as $lRow) {
-        $paidL = floatval($lRow['paid_amount']);
-        if ($paidL > 0 && normalizeReportChannel($lRow['payment_account'] ?? '') === 'Bank Account') {
-            $bankOutflowPeriod += $paidL;
-        }
-    }
-
-    // H. Cumulative All-Time Customer & Supplier Balances + All-Time Bank Net Balance
-    $custLedger = floatval($pdo->query("SELECT COALESCE(SUM(balance), 0) FROM customers")->fetchColumn() ?: 0);
-    $allSalesDue = floatval($pdo->query("SELECT COALESCE(SUM(GREATEST(0, total_sale - paid_amount)), 0) FROM sales")->fetchColumn() ?: 0);
-    $allRepDue   = floatval($pdo->query("SELECT COALESCE(SUM(GREATEST(0, total_amount - paid_amount)), 0) FROM repair_jobs WHERE status != 'Cancelled'")->fetchColumn() ?: 0);
-    $allCustomersDue = max($custLedger, $allSalesDue + $allRepDue);
-
-    $supLedger   = floatval($pdo->query("SELECT COALESCE(SUM(balance), 0) FROM suppliers")->fetchColumn() ?: 0);
-    $allPurDue   = floatval($pdo->query("SELECT COALESCE(SUM(balance), 0) FROM purchases")->fetchColumn() ?: 0);
-    $allSuppliersDue = max($supLedger, $allPurDue);
-
-    // All-time bank balance across Bank Account / Bank Transfer transactions
-    $bankInAll = floatval($pdo->query("
-        SELECT
-            (SELECT COALESCE(SUM(paid_amount), 0) FROM sales WHERE LOWER(payment_method) LIKE '%bank%')
-          + (SELECT COALESCE(SUM(paid_amount), 0) FROM repair_jobs WHERE status != 'Cancelled' AND LOWER(payment_method) LIKE '%bank%')
-          + (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE LOWER(payment_method) LIKE '%bank%')
-    ")->fetchColumn() ?: 0);
-    $bankOutAll = floatval($pdo->query("
-        SELECT
-            (SELECT COALESCE(SUM(paid_amount), 0) FROM purchases WHERE LOWER(payment_method) LIKE '%bank%')
-          + (SELECT COALESCE(SUM(paid_amount), 0) FROM liabilities WHERE transaction_type = 'Debit' AND LOWER(payment_account) LIKE '%bank%')
-    ")->fetchColumn() ?: 0);
-    $bankCurrentBalance = $bankInAll - $bankOutAll;
 }
 
 // ── 4. Derived Statement Totals ─────────────────────────────────────────────
@@ -281,7 +535,7 @@ $totalDiscounts     = $salesDiscounts + $repairDiscounts;
 $netOperatingRev    = $grossRevenue - $totalDiscounts;
 $totalCogs          = $salesCogs + $repairPartsCogs;
 $grossProfit        = $netOperatingRev - $totalCogs;
-$operatingExpenses  = $repairTechCost;
+$operatingExpenses  = $repairTechCost + $periodOtherExpenses;
 $netIncome          = $grossProfit - $operatingExpenses;
 $totalCustomerDue   = $salesDuePeriod + $repairDuePeriod;
 $bankNetPeriodFlow  = $bankInflowPeriod - $bankOutflowPeriod;

@@ -1,0 +1,339 @@
+<?php
+require_once __DIR__ . '/includes/header.php';
+
+$isErp          = defined('DB_NAME') && DB_NAME === 'erp';
+$selectedCustId = intval($_GET['customer_id'] ?? 0);
+$searchQuery    = trim($_GET['q'] ?? '');
+$perPageRaw     = $_GET['per_page'] ?? '10';
+$perPage        = ($perPageRaw === 'all') ? 10000 : max(10, intval($perPageRaw));
+$page           = max(1, intval($_GET['page'] ?? 1));
+$sortCol        = $_GET['sort'] ?? 'balance';
+$sortDir        = (($_GET['dir'] ?? 'desc') === 'asc') ? 'ASC' : 'DESC';
+
+$allowedSorts = [
+    'name'    => 'c.name',
+    'phone'   => 'c.phone',
+    'address' => 'c.address',
+    'balance' => $isErp ? 'c.current_balance' : 'c.balance',
+];
+$orderExpr = ($allowedSorts[$sortCol] ?? ($isErp ? 'c.current_balance' : 'c.balance')) . ' ' . $sortDir . ', c.name ASC';
+
+$balCol  = $isErp ? 'c.current_balance' : 'c.balance';
+$delCond = $isErp ? 'c.deleted_at IS NULL' : '1=1';
+
+// Customer selector list (customers with positive balance first, matching "-- All Customers with Balance --")
+$custOptionsStmt = $pdo->query("
+    SELECT c.id, c.name, COALESCE(c.phone, '') AS phone, {$balCol} AS balance
+    FROM customers c
+    WHERE {$delCond} AND {$balCol} > 0
+    ORDER BY {$balCol} DESC, c.name ASC
+");
+$customerOptions = $custOptionsStmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Build filtered query
+$where  = [$delCond];
+$params = [];
+if ($currentBranch !== 'All Branches') {
+    if ($isErp) {
+        $where[] = "(b.name = ? OR c.home_branch_id IS NULL)";
+        $params[] = $currentBranch;
+    } else {
+        $where[] = "c.branch = ?";
+        $params[] = $currentBranch;
+    }
+}
+if ($selectedCustId > 0) {
+    $where[] = "c.id = ?";
+    $params[] = $selectedCustId;
+} elseif ($searchQuery !== '') {
+    $kw = '%' . $searchQuery . '%';
+    $where[] = "(c.name LIKE ? OR COALESCE(c.phone, '') LIKE ? OR COALESCE(c.address, '') LIKE ?)";
+    array_push($params, $kw, $kw, $kw);
+} else {
+    $where[] = "{$balCol} > 0";
+}
+
+$joinSql = $isErp ? "LEFT JOIN branches b ON b.id = c.home_branch_id" : "";
+$stmt = $pdo->prepare("
+    SELECT c.id, c.code, c.name, COALESCE(c.phone, '0') AS phone,
+           COALESCE(c.address, 'Boorama') AS address, {$balCol} AS balance
+    FROM customers c
+    {$joinSql}
+    WHERE " . implode(' AND ', $where) . "
+    ORDER BY {$orderExpr}
+");
+$stmt->execute($params);
+$allCustomers = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+$totalBalance = 0.00;
+foreach ($allCustomers as $c) {
+    $totalBalance += floatval($c['balance']);
+}
+
+// Handle Excel/CSV download before rendering layout
+if (($_GET['export'] ?? '') === 'csv') {
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="customer_balances_' . date('Y-m-d') . '.csv"');
+    $out = fopen('php://output', 'w');
+    fputcsv($out, ['Customer Name', 'Phone', 'Address', 'Balance']);
+    foreach ($allCustomers as $c) {
+        fputcsv($out, [
+            $c['name'],
+            $c['phone'] !== '' ? $c['phone'] : '0',
+            $c['address'] !== '' ? $c['address'] : 'Boorama',
+            number_format(floatval($c['balance']), 2, '.', ''),
+        ]);
+    }
+    fputcsv($out, ['Total:', '', '', number_format($totalBalance, 2, '.', '')]);
+    fclose($out);
+    exit;
+}
+
+require_once __DIR__ . '/includes/sidebar.php';
+
+$totalCount  = count($allCustomers);
+$totalPages  = max(1, (int) ceil($totalCount / $perPage));
+$page        = min($page, $totalPages);
+$offset      = ($page - 1) * $perPage;
+$pagedRows   = array_slice($allCustomers, $offset, $perPage);
+$showingFrom = $totalCount > 0 ? ($offset + 1) : 0;
+$showingTo   = min($totalCount, $offset + count($pagedRows));
+$userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
+
+$buildUrl = static function (array $overrides) use ($currentBranch, $selectedCustId, $searchQuery, $perPageRaw, $sortCol, $sortDir, $page): string {
+    $q = array_merge([
+        'branch'      => $currentBranch,
+        'customer_id' => $selectedCustId ?: '',
+        'q'           => $searchQuery,
+        'per_page'    => $perPageRaw,
+        'sort'        => $sortCol,
+        'dir'         => strtolower($sortDir),
+        'page'        => $page,
+    ], $overrides);
+    $q = array_filter($q, static fn($v) => $v !== '' && $v !== null && $v !== 0);
+    return 'customer_balance_report.php?' . http_build_query($q);
+};
+?>
+
+<main class="flex-1 min-w-0 space-y-4">
+    <!-- Top Page Heading matching Screenshot 3 -->
+    <div class="no-print">
+        <h1 class="text-base font-black text-slate-800 tracking-tight">Balances Report</h1>
+        <p class="text-[11px] text-slate-500 font-medium">Manage Your Customer Balances Report</p>
+    </div>
+
+    <!-- Top Filter Card matching Screenshot 3 -->
+    <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 space-y-4 no-print">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+            <div class="flex items-center gap-2 text-xs font-black text-[#c00000]">
+                <i data-lucide="sliders-horizontal" class="w-4 h-4"></i>
+                <span>Customer Balances Filter</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <a href="customer_balance_report.php?branch=<?= urlencode($currentBranch) ?>"
+                   class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold flex items-center gap-1">
+                    <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                    <span>Reset</span>
+                </a>
+                <button type="button" onclick="window.print()"
+                        class="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold flex items-center gap-1 cursor-pointer">
+                    <i data-lucide="printer" class="w-3.5 h-3.5"></i>
+                    <span>Print</span>
+                </button>
+                <a href="<?= htmlspecialchars($buildUrl(['export' => 'csv', 'page' => null])) ?>"
+                   class="px-3 py-1.5 rounded-lg border border-emerald-600/30 bg-white hover:bg-emerald-50 text-emerald-700 font-bold flex items-center gap-1">
+                    <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
+                    <span>Excel</span>
+                </a>
+                <button type="button" onclick="window.print()"
+                        class="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-bold flex items-center gap-1 cursor-pointer">
+                    <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
+                    <span>PDF</span>
+                </button>
+            </div>
+        </div>
+
+        <form method="GET" class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end text-xs">
+            <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
+            <input type="hidden" name="per_page" value="<?= htmlspecialchars($perPageRaw) ?>">
+
+            <div class="md:col-span-5">
+                <label class="flex items-center gap-1.5 text-[10px] font-black uppercase text-slate-600 mb-1.5">
+                    <i data-lucide="users" class="w-3.5 h-3.5 text-blue-600"></i>
+                    <span>Select Customer From List</span>
+                </label>
+                <select name="customer_id" onchange="this.form.submit()"
+                        class="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-white focus:border-emerald-600 outline-none font-medium text-slate-700">
+                    <option value="0">-- All Customers with Balance --</option>
+                    <?php foreach ($customerOptions as $co): ?>
+                        <option value="<?= intval($co['id']) ?>" <?= $selectedCustId === intval($co['id']) ? 'selected' : '' ?>>
+                            <?= htmlspecialchars($co['name']) ?> ($<?= number_format(floatval($co['balance']), 2) ?>)
+                        </option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+
+            <div class="md:col-span-1 flex items-center justify-center pb-2">
+                <span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-500">OR</span>
+            </div>
+
+            <div class="md:col-span-4">
+                <label class="flex items-center gap-1.5 text-[10px] font-black uppercase text-slate-600 mb-1.5">
+                    <i data-lucide="search" class="w-3.5 h-3.5 text-blue-600"></i>
+                    <span>Search By Name Or Phone</span>
+                </label>
+                <input type="text" name="q" value="<?= htmlspecialchars($searchQuery) ?>" placeholder="Type customer name or phone..."
+                       class="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-white focus:border-emerald-600 outline-none font-medium">
+            </div>
+
+            <div class="md:col-span-2">
+                <button type="submit"
+                        class="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs shadow-xs flex items-center justify-center gap-1.5 cursor-pointer">
+                    <i data-lucide="search" class="w-3.5 h-3.5"></i>
+                    <span>Search</span>
+                </button>
+            </div>
+        </form>
+    </div>
+
+    <!-- Balances Table Card matching Screenshot 3 -->
+    <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 space-y-4">
+
+        <!-- Table Top Controls -->
+        <div class="flex flex-wrap items-center justify-between gap-3 text-xs no-print">
+            <div class="flex items-center gap-2 text-slate-600 font-medium">
+                <span>Show per page :</span>
+                <span>Show</span>
+                <select onchange="window.location.href=this.value"
+                        class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold outline-none">
+                    <?php foreach (['10' => '10', '25' => '25', '50' => '50', 'all' => 'All'] as $pv => $pl): ?>
+                        <option value="<?= htmlspecialchars($buildUrl(['per_page' => $pv, 'page' => 1])) ?>" <?= (string)$perPageRaw === $pv ? 'selected' : '' ?>>
+                            <?= $pl ?>
+                        </option>
+                    <?php endforeach; ?>
+                </select>
+                <span>entries</span>
+            </div>
+
+            <div>
+                <input type="text" id="live-balance-search" onkeyup="filterBalanceRows(this.value)" placeholder="Search in table..."
+                       class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-emerald-600 w-56">
+            </div>
+        </div>
+
+        <!-- Data Table -->
+        <div class="overflow-x-auto border border-slate-200 rounded-lg">
+            <table class="w-full text-xs border-collapse">
+                <thead>
+                    <tr class="bg-slate-50 text-[#c00000] font-black text-[11px] border-b border-slate-200">
+                        <?php
+                        $cols = [
+                            'name'    => ['label' => 'Customer Name', 'align' => 'text-left'],
+                            'phone'   => ['label' => 'Phone', 'align' => 'text-left'],
+                            'address' => ['label' => 'Address', 'align' => 'text-left'],
+                            'balance' => ['label' => 'Balance', 'align' => 'text-left'],
+                        ];
+                        foreach ($cols as $ck => $cm):
+                            $nextDir = ($sortCol === $ck && $sortDir === 'DESC') ? 'asc' : 'desc';
+                        ?>
+                            <th class="py-2.5 px-4 <?= $cm['align'] ?> border-r last:border-r-0 border-slate-200">
+                                <a href="<?= htmlspecialchars($buildUrl(['sort' => $ck, 'dir' => $nextDir, 'page' => 1])) ?>"
+                                   class="flex items-center justify-between gap-2 hover:text-red-800">
+                                    <span><?= $cm['label'] ?></span>
+                                    <span class="text-slate-300 text-[10px]">&#8597;</span>
+                                </a>
+                            </th>
+                        <?php endforeach; ?>
+                    </tr>
+                </thead>
+                <tbody id="balance-report-tbody" class="divide-y divide-slate-200">
+                    <?php if (empty($pagedRows)): ?>
+                        <tr>
+                            <td colspan="4" class="py-8 text-center text-slate-400 italic">No customers found with matching balance criteria.</td>
+                        </tr>
+                    <?php else: ?>
+                        <?php foreach ($pagedRows as $row): ?>
+                            <tr class="hover:bg-slate-50/70">
+                                <td class="py-2.5 px-4 border-r border-slate-200">
+                                    <a href="payment_receipt.php?customer_id=<?= intval($row['id']) ?>"
+                                       class="inline-flex items-center gap-1.5 font-bold text-blue-600 hover:text-blue-800 hover:underline">
+                                        <span><?= htmlspecialchars($row['name']) ?></span>
+                                        <i data-lucide="rotate-ccw" class="w-3 h-3 text-cyan-600"></i>
+                                    </a>
+                                </td>
+                                <td class="py-2.5 px-4 text-slate-600 font-mono border-r border-slate-200">
+                                    <?= htmlspecialchars($row['phone'] !== '' ? $row['phone'] : '0') ?>
+                                </td>
+                                <td class="py-2.5 px-4 text-slate-600 border-r border-slate-200">
+                                    <?= htmlspecialchars($row['address'] !== '' ? $row['address'] : 'Boorama') ?>
+                                </td>
+                                <td class="py-2.5 px-4 font-mono font-bold text-slate-900">
+                                    $<?= number_format(floatval($row['balance']), 2) ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </tbody>
+                <tfoot>
+                    <tr class="bg-slate-200/90 border-t-2 border-b-2 border-[#c00000] font-black text-xs">
+                        <td colspan="3" class="py-2.5 px-4 text-left text-slate-800 border-r border-slate-300">Total:</td>
+                        <td class="py-2.5 px-4 font-mono text-slate-900">$<?= number_format($totalBalance, 2) ?></td>
+                    </tr>
+                </tfoot>
+            </table>
+        </div>
+
+        <!-- Pagination Row -->
+        <div class="flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500 font-medium no-print">
+            <div>
+                Showing <?= $showingFrom ?> to <?= $showingTo ?> of <?= $totalCount ?> customers
+            </div>
+            <?php if ($totalPages > 1): ?>
+                <div class="flex items-center gap-1">
+                    <a href="<?= htmlspecialchars($buildUrl(['page' => max(1, $page - 1)])) ?>"
+                       class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-bold">&lt;</a>
+                    <?php for ($p = 1; $p <= $totalPages; $p++): ?>
+                        <a href="<?= htmlspecialchars($buildUrl(['page' => $p])) ?>"
+                           class="px-3 py-1.5 rounded-lg border font-bold <?= $p === $page ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700' ?>">
+                            <?= $p ?>
+                        </a>
+                    <?php endfor; ?>
+                    <a href="<?= htmlspecialchars($buildUrl(['page' => min($totalPages, $page + 1)])) ?>"
+                       class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-bold">&gt;</a>
+                </div>
+            <?php endif; ?>
+        </div>
+
+        <!-- Bottom Report Footer Strip -->
+        <div class="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[9px] text-slate-400">
+            <div>
+                <span class="font-black text-[#c00000]">AMAANI ELECTRONICS</span>
+                <span class="mx-1">&bull;</span>
+                <span class="italic">Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</span>
+            </div>
+            <div class="font-semibold text-slate-500">
+                Tel: 634547497 / 0634515815 &nbsp;|&nbsp;
+                <span class="text-emerald-600 font-bold">ZAAD: 509900</span> &nbsp;|&nbsp;
+                <span class="text-amber-600 font-bold">eDahab: 721118</span>
+            </div>
+            <div>
+                Generated: <?= date('d/m/Y h:i A') ?> &bull; User: <?= htmlspecialchars($userDisplay) ?>
+            </div>
+        </div>
+
+    </div>
+</main>
+
+<script>
+function filterBalanceRows(query) {
+    const q = query.toLowerCase().trim();
+    const rows = document.querySelectorAll('#balance-report-tbody tr');
+    rows.forEach(tr => {
+        if (tr.children.length === 1) return;
+        const txt = tr.textContent.toLowerCase();
+        tr.style.display = txt.includes(q) ? '' : 'none';
+    });
+}
+</script>
+
+<?php require_once __DIR__ . '/includes/footer.php'; ?>

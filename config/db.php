@@ -1,6 +1,6 @@
 <?php
-// Database configuration for CAALAMI ELECTRONICS ERP
-define('DB_HOST', 'localhost:3307');
+// Database configuration for AMAANI ELECTRONICS ERP
+define('DB_HOST', 'localhost');
 define('DB_USER', 'root');
 define('DB_PASS', '');
 define('DB_NAME', 'erp');

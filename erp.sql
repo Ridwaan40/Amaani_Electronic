@@ -468,7 +468,7 @@ INSERT INTO
 VALUES
   (
     1,
-    'CAALAMI ELECTRONICS',
+    'AMAANI ELECTRONICS',
     NULL,
     'Hoyga Qalabka Elektaroonigga ah & Qalabka Casriga ah',
     NULL,

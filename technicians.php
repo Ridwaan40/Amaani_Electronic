@@ -1,4 +1,11 @@
 <?php
+if (isset($_GET['report']) && $_GET['report'] === 'costs') {
+    $qs = [];
+    if (!empty($_GET['branch'])) $qs['branch'] = $_GET['branch'];
+    $target = 'technician_costs_report.php' . ($qs ? '?' . http_build_query($qs) : '');
+    header('Location: ' . $target);
+    exit;
+}
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
 
@@ -161,7 +168,7 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                 <i data-lucide="user-plus" class="w-3.5 h-3.5"></i>
                 <span>Add Technician</span>
             </button>
-            <a href="technicians.php?report=costs" class="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs shadow-xs transition-colors flex items-center gap-1.5">
+            <a href="technician_costs_report.php?branch=<?= urlencode($currentBranch) ?>" class="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs shadow-xs transition-colors flex items-center gap-1.5">
                 <i data-lucide="file-text" class="w-3.5 h-3.5 text-emerald-600"></i>
                 <span>Technician Costs Report</span>
             </a>

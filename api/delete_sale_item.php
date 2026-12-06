@@ -25,6 +25,59 @@ try {
         exit;
     }
 
+    if (defined('DB_NAME') && DB_NAME === 'erp') {
+        $saleId = intval($item['sale_id']);
+        $qty    = max(0, floatval($item['qty']) - floatval($item['returned_qty'] ?? 0));
+        $prodId = intval($item['product_id'] ?? 0);
+
+        $sQuery = $pdo->prepare("SELECT * FROM sales WHERE id = ? LIMIT 1");
+        $sQuery->execute([$saleId]);
+        $sale = $sQuery->fetch(PDO::FETCH_ASSOC);
+
+        if ($prodId > 0 && $qty > 0) {
+            $whId = intval($sale['warehouse_id'] ?? 1);
+            $pdo->prepare("UPDATE stock_balances SET qty_on_hand = qty_on_hand + ?, last_movement_at = NOW() WHERE warehouse_id = ? AND product_id = ?")
+                ->execute([$qty, $whId, $prodId]);
+        }
+
+        $pdo->prepare("DELETE FROM sale_items WHERE id = ?")->execute([$id]);
+
+        if ($sale) {
+            $remQuery = $pdo->prepare("SELECT COUNT(*) AS cnt, COALESCE(SUM(line_total), 0) AS new_subtotal FROM sale_items WHERE sale_id = ?");
+            $remQuery->execute([$saleId]);
+            $remData     = $remQuery->fetch(PDO::FETCH_ASSOC);
+            $remCount    = intval($remData['cnt']);
+            $newSubtotal = floatval($remData['new_subtotal']);
+            $oldDebt     = floatval($sale['balance_amount'] ?? 0);
+
+            if ($remCount <= 0) {
+                $pdo->prepare("UPDATE sales SET status = 'cancelled', subtotal = 0, net_total = 0, balance_amount = 0, cancelled_at = NOW(), cancel_reason = 'Items deleted from invoice list' WHERE id = ?")
+                    ->execute([$saleId]);
+                if ($oldDebt > 0 && !empty($sale['customer_id'])) {
+                    $pdo->prepare("UPDATE customers SET current_balance = GREATEST(0, current_balance - ?) WHERE id = ?")
+                        ->execute([$oldDebt, $sale['customer_id']]);
+                }
+            } else {
+                $discount   = floatval($sale['discount_amount'] ?? 0);
+                $newNet     = max(0, $newSubtotal - $discount);
+                $paid       = floatval($sale['paid_amount'] ?? 0);
+                $newDebt    = max(0, $newNet - $paid);
+                $payStatus  = ($newDebt <= 0.001) ? 'paid' : (($paid > 0) ? 'partial' : 'unpaid');
+                $pdo->prepare("UPDATE sales SET subtotal = ?, net_total = ?, balance_amount = ?, payment_status = ? WHERE id = ?")
+                    ->execute([$newSubtotal, $newNet, $newDebt, $payStatus, $saleId]);
+                $diffDebt = $oldDebt - $newDebt;
+                if ($diffDebt != 0 && !empty($sale['customer_id'])) {
+                    $pdo->prepare("UPDATE customers SET current_balance = GREATEST(0, current_balance - ?) WHERE id = ?")
+                        ->execute([$diffDebt, $sale['customer_id']]);
+                }
+            }
+        }
+
+        $pdo->commit();
+        echo json_encode(['success' => true]);
+        exit;
+    }
+
     $saleId = intval($item['sale_id'] ?? 0);
     $txId = trim($item['transaction_id'] ?? '');
     $qty = intval($item['qty'] ?? 1);

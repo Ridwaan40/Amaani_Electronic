@@ -56,7 +56,7 @@ $sparesTotal = array_sum(array_column($parts, 'total'));
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Repair Ticket #<?= htmlspecialchars($job['job_number']) ?> - CAALAMI ELECTRONICS</title>
+    <title>Repair Ticket #<?= htmlspecialchars($job['job_number']) ?> - AMAANI ELECTRONICS</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <style>
         @page { size: A4; margin: 10mm; }
@@ -105,7 +105,7 @@ $sparesTotal = array_sum(array_column($parts, 'total'));
                          class="h-16 w-auto object-contain">
                     <div>
                         <h1 class="text-xl font-black text-[#c00000] tracking-wide uppercase leading-tight">
-                            CAALAMI ELECTRONICS
+                            AMAANI ELECTRONICS
                         </h1>
                         <p class="text-[11px] text-slate-500 font-medium mt-0.5">
                             Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga

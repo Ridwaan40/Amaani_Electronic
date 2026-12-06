@@ -28,16 +28,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_customer'])) {
     if (empty($name)) {
         $errorMsg = 'Fadlan geli magaca macmiilka (Customer Name is required).';
     } else {
-        // Generate customer code e.g. MC-001
-        $nextId = $pdo->query("SELECT IFNULL(MAX(id), 0) + 1 FROM customers")->fetchColumn();
-        $code = 'MC-' . str_pad($nextId, 3, '0', STR_PAD_LEFT);
+        if (defined('DB_NAME') && DB_NAME === 'erp') {
+            $userId = intval($_SESSION['user']['id'] ?? 2);
+            $bStmt = $pdo->prepare("SELECT id FROM branches WHERE name = ? LIMIT 1");
+            $bStmt->execute([$branch]);
+            $branchId = intval($bStmt->fetchColumn() ?: 1);
+            $code = 'CUS-' . strtoupper(substr(md5($name . microtime(true)), 0, 12));
+            $phoneNorm = preg_replace('/[^0-9+]/', '', $phone);
+            $stmt = $pdo->prepare("
+                INSERT INTO customers
+                (code, name, phone, phone_normalized, opening_balance, current_balance, address, description, home_branch_id, created_by, updated_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $stmt->execute([$code, $name, $phone, $phoneNorm ?: null, $openingBalance, $openingBalance, $address, $description, $branchId, $userId, $userId]);
+        } else {
+            // Generate customer code e.g. MC-001
+            $nextId = $pdo->query("SELECT IFNULL(MAX(id), 0) + 1 FROM customers")->fetchColumn();
+            $code = 'MC-' . str_pad($nextId, 3, '0', STR_PAD_LEFT);
 
-        $stmt = $pdo->prepare("
-            INSERT INTO customers 
-            (code, name, phone, balance, address, description, branch, created_user, created_at) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURDATE())
-        ");
-        $stmt->execute([$code, $name, $phone, $openingBalance, $address, $description, $branch, $createdUser]);
+            $stmt = $pdo->prepare("
+                INSERT INTO customers 
+                (code, name, phone, balance, address, description, branch, created_user, created_at) 
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURDATE())
+            ");
+            $stmt->execute([$code, $name, $phone, $openingBalance, $address, $description, $branch, $createdUser]);
+        }
 
         safeRedirect("customers.php?created=1");
     }

@@ -5,24 +5,66 @@ require_once __DIR__ . '/includes/sidebar.php';
 $startDate = $_GET['start_date'] ?? date('Y-m-d', strtotime('-30 days'));
 $endDate   = $_GET['end_date'] ?? date('Y-m-d');
 
-$branchCond = ($currentBranch === 'All Branches') ? '1=1' : 'si.branch = ' . $pdo->quote($currentBranch);
+if (defined('DB_NAME') && DB_NAME === 'erp') {
+    $branchCond = ($currentBranch === 'All Branches') ? '1=1' : 'b.name = ' . $pdo->quote($currentBranch);
+    $detailStmt = $pdo->prepare("
+        SELECT
+            si.id,
+            si.sale_id,
+            si.product_id,
+            COALESCE(p.name, si.description) AS product_name,
+            GREATEST(0, si.qty - si.returned_qty) AS qty,
+            si.unit_price AS sold_price,
+            si.unit_price,
+            COALESCE(si.list_price, si.unit_price) AS previous_price,
+            COALESCE(si.unit_cost, 0) AS last_price,
+            COALESCE(si.unit_cost, 0) AS wholesale_price,
+            GREATEST(0, (si.qty - si.returned_qty) * si.unit_price) AS total_price,
+            CASE WHEN si.returned_qty >= si.qty THEN 'Returned' ELSE CONCAT(UPPER(LEFT(COALESCE(s.price_level, 'retail'), 1)), SUBSTRING(COALESCE(s.price_level, 'retail'), 2)) END AS sale_type,
+            COALESCE(u.code, 'Pcs') AS unit,
+            s.sale_no AS transaction_id,
+            s.sale_date AS display_date,
+            COALESCE(c.name, 'Walk-in Customer') AS customer_name,
+            COALESCE(c.phone, '—') AS customer_phone,
+            COALESCE((
+                SELECT GROUP_CONCAT(DISTINCT pm.name SEPARATOR ', ')
+                FROM customer_payments cp
+                JOIN payment_methods pm ON pm.id = cp.payment_method_id
+                WHERE cp.sale_id = s.id AND cp.status = 'posted'
+            ), CASE WHEN s.payment_status = 'unpaid' THEN 'Credit' ELSE 'Cash On Hand' END) AS payment_method
+        FROM sale_items si
+        JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN branches b ON b.id = s.branch_id
+        LEFT JOIN products p ON p.id = si.product_id
+        LEFT JOIN units u ON u.id = p.unit_id
+        LEFT JOIN customers c ON c.id = s.customer_id
+        WHERE $branchCond
+          AND s.status != 'cancelled'
+          AND (si.qty - si.returned_qty) > 0
+          AND DATE(s.sale_date) >= ?
+          AND DATE(s.sale_date) <= ?
+        ORDER BY s.sale_date DESC, si.id DESC
+    ");
+} else {
+    $branchCond = ($currentBranch === 'All Branches') ? '1=1' : 'si.branch = ' . $pdo->quote($currentBranch);
 
-// 1. Detailed Sales Records
-$detailStmt = $pdo->prepare("
-    SELECT 
-        si.*,
-        COALESCE(s.sale_date, si.created_at) AS display_date,
-        COALESCE(s.customer_name, 'Walk-in Customer') AS customer_name,
-        COALESCE(s.phone, '—') AS customer_phone,
-        COALESCE(s.payment_method, 'Cash On Hand') AS payment_method
-    FROM sale_items si
-    LEFT JOIN sales s ON (si.sale_id = s.id OR (si.sale_id IS NULL AND si.transaction_id = s.invoice_number))
-    WHERE $branchCond
-      AND COALESCE(si.sale_type, 'Retail') != 'Returned'
-      AND DATE(COALESCE(s.sale_date, si.created_at, CURDATE())) >= ?
-      AND DATE(COALESCE(s.sale_date, si.created_at, CURDATE())) <= ?
-    ORDER BY display_date DESC, si.id DESC
-");
+    // 1. Detailed Sales Records
+    $detailStmt = $pdo->prepare("
+        SELECT 
+            si.*,
+            COALESCE(s.sale_date, si.created_at) AS display_date,
+            COALESCE(s.customer_name, 'Walk-in Customer') AS customer_name,
+            COALESCE(s.phone, '—') AS customer_phone,
+            COALESCE(s.payment_method, 'Cash On Hand') AS payment_method
+        FROM sale_items si
+        LEFT JOIN sales s ON (si.sale_id = s.id OR (si.sale_id IS NULL AND si.transaction_id = s.invoice_number))
+        WHERE $branchCond
+          AND COALESCE(si.sale_type, 'Retail') != 'Returned'
+          AND DATE(COALESCE(s.sale_date, si.created_at, CURDATE())) >= ?
+          AND DATE(COALESCE(s.sale_date, si.created_at, CURDATE())) <= ?
+        ORDER BY display_date DESC, si.id DESC
+    ");
+}
 $detailStmt->execute([$startDate, $endDate]);
 $detailedRecords = $detailStmt->fetchAll(PDO::FETCH_ASSOC);
 

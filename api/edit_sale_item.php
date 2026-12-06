@@ -28,6 +28,37 @@ try {
         exit;
     }
 
+    if (defined('DB_NAME') && DB_NAME === 'erp') {
+        $newQty   = $qty > 0 ? $qty : floatval($item['qty']);
+        $newPrice = $price > 0 ? $price : floatval($item['unit_price']);
+        $newTotal = round($newQty * $newPrice, 2);
+        $newName  = $name !== '' ? $name : ($item['description'] ?? 'Product');
+
+        $pdo->prepare("UPDATE sale_items SET description = ?, qty = ?, unit_price = ?, line_total = ? WHERE id = ?")
+            ->execute([$newName, $newQty, $newPrice, $newTotal, $id]);
+
+        $saleId = intval($item['sale_id']);
+        $sQuery = $pdo->prepare("SELECT * FROM sales WHERE id = ?");
+        $sQuery->execute([$saleId]);
+        if ($sale = $sQuery->fetch(PDO::FETCH_ASSOC)) {
+            $remQuery = $pdo->prepare("SELECT COALESCE(SUM(line_total), 0) FROM sale_items WHERE sale_id = ?");
+            $remQuery->execute([$saleId]);
+            $newSubtotal = floatval($remQuery->fetchColumn());
+            $discount    = floatval($sale['discount_amount'] ?? 0);
+            $newNetTotal = max(0, $newSubtotal - $discount);
+            $paid        = floatval($sale['paid_amount'] ?? 0);
+            $newBalance  = max(0, $newNetTotal - $paid);
+            $payStatus   = ($newBalance <= 0.001) ? 'paid' : (($paid > 0) ? 'partial' : 'unpaid');
+
+            $pdo->prepare("UPDATE sales SET subtotal = ?, net_total = ?, balance_amount = ?, payment_status = ? WHERE id = ?")
+                ->execute([$newSubtotal, $newNetTotal, $newBalance, $payStatus, $saleId]);
+        }
+
+        $pdo->commit();
+        echo json_encode(['success' => true]);
+        exit;
+    }
+
     $newQty = $qty > 0 ? $qty : intval($item['qty']);
     $newPrice = $price > 0 ? $price : floatval($item['unit_price']);
     $newTotal = $newQty * $newPrice;

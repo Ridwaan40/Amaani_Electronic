@@ -9,6 +9,39 @@ $receipt = null;
 $isUnpaidStatement = false;
 
 if ($paymentId > 0) {
+    if (defined('DB_NAME') && DB_NAME === 'erp') {
+        $stmt = $pdo->prepare("
+            SELECT cp.*,
+                   COALESCE(pm.name, 'Cash On Hand') AS payment_method,
+                   COALESCE(c.name, 'Customer') AS cust_name,
+                   COALESCE(c.phone, '') AS cust_phone,
+                   COALESCE(u.full_name, u.username, 'Admin') AS received_by,
+                   COALESCE(b.name, 'Boorama Branch') AS branch_name
+            FROM customer_payments cp
+            LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
+            LEFT JOIN customers c ON c.id = cp.customer_id
+            LEFT JOIN users u ON u.id = cp.created_by
+            LEFT JOIN branches b ON b.id = cp.branch_id
+            WHERE cp.id = ?
+        ");
+        $stmt->execute([$paymentId]);
+        $p = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($p) {
+            $receipt = [
+                'receipt_no'   => $p['payment_no'] ?: ('#' . $p['id']),
+                'date'         => !empty($p['payment_date']) ? date('d/m/Y', strtotime($p['payment_date'])) : date('d/m/Y'),
+                'method'       => $p['payment_method'],
+                'cust_name'    => $p['cust_name'],
+                'cust_phone'   => $p['cust_phone'] ?: '—',
+                'received_by'  => $p['received_by'],
+                'branch'       => $p['branch_name'],
+                'prev_balance' => floatval($p['previous_balance']),
+                'discount'     => floatval($p['discount_amount']),
+                'amount_paid'  => floatval($p['amount']),
+                'rem_balance'  => floatval($p['balance_after']),
+            ];
+        }
+    } else {
     $stmt = $pdo->prepare("SELECT * FROM payments WHERE id = ?");
     $stmt->execute([$paymentId]);
     $p = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -27,13 +60,14 @@ if ($paymentId > 0) {
             'rem_balance'  => floatval($p['remaining_balance']),
         ];
     }
+    }
 } elseif ($customerId > 0) {
     $stmt = $pdo->prepare("SELECT * FROM customers WHERE id = ?");
     $stmt->execute([$customerId]);
     $c = $stmt->fetch(PDO::FETCH_ASSOC);
     if ($c) {
         $isUnpaidStatement = true;
-        $bal = floatval($c['balance']);
+        $bal = floatval($c['current_balance'] ?? ($c['balance'] ?? 0));
         $receipt = [
             'receipt_no'   => 'DUE-' . $c['id'],
             'date'         => date('d/m/Y'),

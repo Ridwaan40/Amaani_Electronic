@@ -11,6 +11,93 @@ $techFilter  = intval($_GET['technician'] ?? 0);
 $svcFilter   = trim($_GET['service'] ?? 'All Services');
 $searchKey   = trim($_GET['search'] ?? '');
 
+if (defined('DB_NAME') && DB_NAME === 'erp') {
+    $technicians = $pdo->query("SELECT id, full_name AS name FROM technicians ORDER BY full_name ASC")->fetchAll(PDO::FETCH_ASSOC);
+    $services    = $pdo->query("SELECT id, name FROM repair_services ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+
+    $where = ["1=1"];
+    $params = [];
+    $revMap = ['Received' => 'received', 'In Progress' => 'in_progress', 'Ready' => 'ready_for_pickup', 'Delivered' => 'delivered', 'Cancelled' => 'cancelled'];
+
+    if ($currentBranch !== 'All Branches') {
+        $where[] = "b.name = ?";
+        $params[] = $currentBranch;
+    }
+    if (!empty($startDate)) {
+        $where[] = "r.intake_date >= ?";
+        $params[] = $startDate;
+    }
+    if (!empty($endDate)) {
+        $where[] = "r.intake_date <= ?";
+        $params[] = $endDate;
+    }
+    if ($jobStatus !== 'All Statuses' && !empty($jobStatus)) {
+        $where[] = "r.status = ?";
+        $params[] = $revMap[$jobStatus] ?? strtolower($jobStatus);
+    }
+    if ($techFilter > 0) {
+        $where[] = "r.technician_id = ?";
+        $params[] = $techFilter;
+    }
+    if ($svcFilter !== 'All Services' && !empty($svcFilter)) {
+        $where[] = "r.service_description LIKE ?";
+        $params[] = '%' . $svcFilter . '%';
+    }
+    if (!empty($searchKey)) {
+        $where[] = "(c.name LIKE ? OR c.phone LIKE ? OR r.job_no LIKE ? OR r.device_name LIKE ? OR r.serial_imei LIKE ?)";
+        $kw = '%' . $searchKey . '%';
+        array_push($params, $kw, $kw, $kw, $kw, $kw);
+    }
+
+    $whereSql = implode(' AND ', $where);
+    $sql = "
+        SELECT r.id,
+               r.job_no AS job_number,
+               COALESCE(c.name, 'Walk-In-Customer') AS customer_name,
+               COALESCE(c.phone, '') AS customer_phone,
+               r.device_name AS device_model,
+               r.brand,
+               r.serial_imei,
+               r.reported_problem,
+               r.diagnostic_notes,
+               r.technician_id,
+               COALESCE(t.full_name, 'Unassigned') AS technician_name,
+               r.technician_cost,
+               COALESCE(r.service_description, '') AS service_name,
+               r.service_price AS service_cost,
+               COALESCE((SELECT SUM(rjp.line_total) FROM repair_job_parts rjp WHERE rjp.repair_job_id = r.id AND rjp.status = 'attached' AND rjp.charge_mode = 'billed'), 0) AS parts_cost,
+               r.discount_amount AS discount,
+               COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted' AND cp.direction = 'in'), 0) AS paid_amount,
+               CASE r.status
+                   WHEN 'received' THEN 'Received'
+                   WHEN 'in_progress' THEN 'In Progress'
+                   WHEN 'ready_for_pickup' THEN 'Ready'
+                   WHEN 'delivered' THEN 'Delivered'
+                   WHEN 'cancelled' THEN 'Cancelled'
+                   ELSE 'Received'
+               END AS status,
+               r.intake_date,
+               (SELECT COUNT(*) FROM repair_job_parts p WHERE p.repair_job_id = r.id AND p.status = 'attached') AS parts_count,
+               COALESCE((SELECT SUM(rjp.line_total - (rjp.qty * rjp.unit_cost)) FROM repair_job_parts rjp WHERE rjp.repair_job_id = r.id AND rjp.status = 'attached'), 0) AS parts_profit
+        FROM repair_jobs r
+        LEFT JOIN customers c ON c.id = r.customer_id
+        LEFT JOIN branches b ON b.id = r.branch_id
+        LEFT JOIN technicians t ON t.id = r.technician_id
+        WHERE $whereSql
+        ORDER BY r.intake_date DESC, r.id DESC
+    ";
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    $rawJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $jobs = [];
+    foreach ($rawJobs as $j) {
+        $j['total_amount'] = max(0, floatval($j['service_cost']) + floatval($j['parts_cost']) - floatval($j['discount']));
+        if ($payStatus === 'Paid' && floatval($j['paid_amount']) < $j['total_amount']) continue;
+        if ($payStatus === 'Partial / Due' && !(floatval($j['paid_amount']) > 0 && floatval($j['paid_amount']) < $j['total_amount'])) continue;
+        if ($payStatus === 'Unpaid' && floatval($j['paid_amount']) > 0) continue;
+        $jobs[] = $j;
+    }
+} else {
 $technicians = $pdo->query("SELECT id, name FROM technicians ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
 $services    = $pdo->query("SELECT id, name FROM repair_services ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
 
@@ -73,6 +160,7 @@ $sql = "
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $jobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
+}
 
 // Compute KPIs & Totals
 $totalJobs     = count($jobs);
