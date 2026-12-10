@@ -1,255 +1,28 @@
 <?php
 require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/customer_history_data.php';
 
-$isErp         = defined('DB_NAME') && DB_NAME === 'erp';
-$customerId    = intval($_GET['customer_id'] ?? 0);
-$searchQuery   = trim($_GET['q'] ?? '');
-$deptFilter    = trim($_GET['dept'] ?? 'All Departments');
-$invoiceStatus = trim($_GET['inv_status'] ?? 'All Invoices');
-$startDate     = trim($_GET['start_date'] ?? '');
-$endDate       = trim($_GET['end_date'] ?? '');
-if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
-    [$startDate, $endDate] = [$endDate, $startDate];
-}
-
-$balCol  = $isErp ? 'current_balance' : 'balance';
-$delCond = $isErp ? 'WHERE deleted_at IS NULL' : '';
-
-// Dropdown options
-$customerOptions = $pdo->query("
-    SELECT id, name, COALESCE(phone, '') AS phone, {$balCol} AS balance
-    FROM customers
-    {$delCond}
-    ORDER BY name ASC
-")->fetchAll(PDO::FETCH_ASSOC);
-
-$branchesList = $pdo->query("SELECT name FROM branches ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
-if (empty($branchesList)) {
-    $branchesList = ['Boorama Branch'];
-}
-
-$hasSelection = ($customerId > 0 || $searchQuery !== '');
-$invoices = [];
-$settlements = [];
-$matchedCustomerIds = [];
-
-$totalInvoices    = 0;
-$totalProductsQty = 0;
-$totalInvoiced    = 0.00;
-$invoicePayments  = 0.00;
-$invoiceDues      = 0.00;
-$debtSettlements  = 0.00;
-$netBalanceDue    = 0.00;
-
-if ($hasSelection) {
-    if ($isErp) {
-        // Resolve matching customer(s)
-        if ($customerId > 0) {
-            $cStmt = $pdo->prepare("SELECT id, name, phone, current_balance FROM customers WHERE id = ? AND deleted_at IS NULL");
-            $cStmt->execute([$customerId]);
-            $cRows = $cStmt->fetchAll(PDO::FETCH_ASSOC);
-        } else {
-            $kw = '%' . $searchQuery . '%';
-            $cStmt = $pdo->prepare("
-                SELECT DISTINCT c.id, c.name, c.phone, c.current_balance
-                FROM customers c
-                LEFT JOIN sales s ON s.customer_id = c.id
-                WHERE c.deleted_at IS NULL
-                  AND (c.name LIKE ? OR COALESCE(c.phone, '') LIKE ? OR COALESCE(s.sale_no, '') LIKE ?)
-            ");
-            $cStmt->execute([$kw, $kw, $kw]);
-            $cRows = $cStmt->fetchAll(PDO::FETCH_ASSOC);
-        }
-
-        foreach ($cRows as $cr) {
-            $matchedCustomerIds[] = intval($cr['id']);
-            $netBalanceDue += floatval($cr['current_balance']);
-        }
-
-        // Fetch sales matching customer(s) or invoice search
-        $sWhere = ["s.status != 'cancelled'"];
-        $sParams = [];
-        if ($customerId > 0) {
-            $sWhere[] = "s.customer_id = ?";
-            $sParams[] = $customerId;
-        } else {
-            $kw = '%' . $searchQuery . '%';
-            $sWhere[] = "(c.name LIKE ? OR COALESCE(c.phone, '') LIKE ? OR s.sale_no LIKE ?)";
-            array_push($sParams, $kw, $kw, $kw);
-        }
-        if ($deptFilter !== 'All Departments' && $deptFilter !== '') {
-            $sWhere[] = "b.name = ?";
-            $sParams[] = $deptFilter;
-        }
-        if ($invoiceStatus === 'Paid') {
-            $sWhere[] = "s.balance_amount <= 0.001";
-        } elseif ($invoiceStatus === 'Partial') {
-            $sWhere[] = "s.paid_amount > 0 AND s.balance_amount > 0.001";
-        } elseif ($invoiceStatus === 'Unpaid / Due') {
-            $sWhere[] = "s.balance_amount > 0.001";
-        }
-        if ($startDate !== '') {
-            $sWhere[] = "s.sale_date >= ?";
-            $sParams[] = $startDate;
-        }
-        if ($endDate !== '') {
-            $sWhere[] = "s.sale_date <= ?";
-            $sParams[] = $endDate;
-        }
-
-        $invStmt = $pdo->prepare("
-            SELECT s.id,
-                   s.sale_no AS invoice_number,
-                   s.sale_date,
-                   COALESCE(b.name, 'Boorama Branch') AS branch_name,
-                   COALESCE(c.name, 'Walk-In Customer') AS customer_name,
-                   COALESCE(c.phone, '') AS customer_phone,
-                   s.subtotal,
-                   s.discount_amount AS discount,
-                   s.net_total,
-                   s.paid_amount,
-                   s.balance_amount,
-                   s.payment_status,
-                   COALESCE((
-                       SELECT GROUP_CONCAT(DISTINCT pm.name SEPARATOR ', ')
-                       FROM customer_payments cp
-                       JOIN payment_methods pm ON pm.id = cp.payment_method_id
-                       WHERE cp.sale_id = s.id AND cp.status = 'posted'
-                   ), CASE WHEN s.balance_amount > 0 THEN 'Credit' ELSE 'Cash On Hand' END) AS payment_method
-            FROM sales s
-            LEFT JOIN customers c ON c.id = s.customer_id
-            LEFT JOIN branches b ON b.id = s.branch_id
-            WHERE " . implode(' AND ', $sWhere) . "
-            ORDER BY s.sale_date DESC, s.id DESC
-        ");
-        $invStmt->execute($sParams);
-        $invoices = $invStmt->fetchAll(PDO::FETCH_ASSOC);
-
-        if (!empty($invoices)) {
-            $saleIds = array_map(static fn($r) => intval($r['id']), $invoices);
-            $placeholders = implode(',', array_fill(0, count($saleIds), '?'));
-            $itStmt = $pdo->prepare("
-                SELECT si.sale_id,
-                       COALESCE(p.name, si.description) AS product_name,
-                       COALESCE(u.code, 'Pcs') AS unit,
-                       si.qty,
-                       si.unit_price,
-                       si.line_total,
-                       si.returned_qty
-                FROM sale_items si
-                LEFT JOIN products p ON p.id = si.product_id
-                LEFT JOIN units u ON u.id = p.unit_id
-                WHERE si.sale_id IN ($placeholders)
-                ORDER BY si.id ASC
-            ");
-            $itStmt->execute($saleIds);
-            $itemsGrouped = [];
-            foreach ($itStmt->fetchAll(PDO::FETCH_ASSOC) as $it) {
-                $itemsGrouped[intval($it['sale_id'])][] = $it;
-            }
-            foreach ($invoices as &$inv) {
-                $inv['items'] = $itemsGrouped[intval($inv['id'])] ?? [];
-                foreach ($inv['items'] as $it) {
-                    $totalProductsQty += floatval($it['qty']) - floatval($it['returned_qty']);
-                }
-                $totalInvoices++;
-                $totalInvoiced   += floatval($inv['net_total']);
-                $invoicePayments += floatval($inv['paid_amount']);
-                $invoiceDues     += floatval($inv['balance_amount']);
-            }
-            unset($inv);
-        }
-
-        // Debt settlements from customer_payments
-        if (!empty($matchedCustomerIds)) {
-            $cPh = implode(',', array_fill(0, count($matchedCustomerIds), '?'));
-            $pWhere = ["cp.customer_id IN ($cPh)", "cp.status = 'posted'", "cp.direction = 'in'", "cp.purpose IN ('debt_collection', 'repair_deposit')"];
-            $pParams = $matchedCustomerIds;
-            if ($deptFilter !== 'All Departments' && $deptFilter !== '') {
-                $pWhere[] = "b.name = ?";
-                $pParams[] = $deptFilter;
-            }
-            if ($startDate !== '') {
-                $pWhere[] = "cp.payment_date >= ?";
-                $pParams[] = $startDate;
-            }
-            if ($endDate !== '') {
-                $pWhere[] = "cp.payment_date <= ?";
-                $pParams[] = $endDate;
-            }
-            $payStmt = $pdo->prepare("
-                SELECT cp.payment_no,
-                       cp.payment_date,
-                       cp.purpose,
-                       cp.amount,
-                       cp.discount_amount,
-                       cp.balance_after,
-                       cp.reference_no,
-                       cp.notes,
-                       c.name AS customer_name,
-                       COALESCE(pm.name, 'Cash On Hand') AS payment_method,
-                       COALESCE(fa.name, '') AS account_name
-                FROM customer_payments cp
-                LEFT JOIN customers c ON c.id = cp.customer_id
-                LEFT JOIN branches b ON b.id = cp.branch_id
-                LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
-                LEFT JOIN financial_accounts fa ON fa.id = cp.financial_account_id
-                WHERE " . implode(' AND ', $pWhere) . "
-                ORDER BY cp.payment_date DESC, cp.id DESC
-            ");
-            $payStmt->execute($pParams);
-            $settlements = $payStmt->fetchAll(PDO::FETCH_ASSOC);
-            foreach ($settlements as $st) {
-                $debtSettlements += floatval($st['amount']);
-            }
-        }
-    } else {
-        $kw = '%' . $searchQuery . '%';
-        $cTargetName = '';
-        if ($customerId > 0) {
-            $cRow = $pdo->prepare("SELECT name, balance FROM customers WHERE id = ?");
-            $cRow->execute([$customerId]);
-            $cr = $cRow->fetch(PDO::FETCH_ASSOC);
-            if ($cr) {
-                $cTargetName = $cr['name'];
-                $netBalanceDue = floatval($cr['balance']);
-            }
-        }
-        $sWhere = ["1=1"];
-        $sParams = [];
-        if ($cTargetName !== '') {
-            $sWhere[] = "s.customer_name = ?";
-            $sParams[] = $cTargetName;
-        } else {
-            $sWhere[] = "(s.customer_name LIKE ? OR s.phone LIKE ? OR s.invoice_number LIKE ?)";
-            array_push($sParams, $kw, $kw, $kw);
-        }
-        if ($startDate !== '') {
-            $sWhere[] = "s.sale_date >= ?";
-            $sParams[] = $startDate;
-        }
-        if ($endDate !== '') {
-            $sWhere[] = "s.sale_date <= ?";
-            $sParams[] = $endDate;
-        }
-        $invStmt = $pdo->prepare("SELECT id, invoice_number, sale_date, branch AS branch_name, customer_name, phone AS customer_phone, subtotal, discount, total_sale AS net_total, paid_amount, GREATEST(0, total_sale - paid_amount) AS balance_amount, status AS payment_status, payment_method FROM sales s WHERE " . implode(' AND ', $sWhere) . " ORDER BY s.sale_date DESC, s.id DESC");
-        $invStmt->execute($sParams);
-        $invoices = $invStmt->fetchAll(PDO::FETCH_ASSOC);
-        foreach ($invoices as &$inv) {
-            $it = $pdo->prepare("SELECT product_name, unit, qty, unit_price, total_price AS line_total, 0 AS returned_qty FROM sale_items WHERE sale_id = ?");
-            $it->execute([intval($inv['id'])]);
-            $inv['items'] = $it->fetchAll(PDO::FETCH_ASSOC);
-            $totalInvoices++;
-            $totalInvoiced   += floatval($inv['net_total']);
-            $invoicePayments += floatval($inv['paid_amount']);
-            $invoiceDues     += floatval($inv['balance_amount']);
-            foreach ($inv['items'] as $ii) {
-                $totalProductsQty += floatval($ii['qty']);
-            }
-        }
-        unset($inv);
-    }
-}
+$data = loadCustomerHistoryData($pdo, $_GET);
+$isErp                = $data['isErp'];
+$customerId           = $data['customerId'];
+$searchQuery          = $data['searchQuery'];
+$deptFilter           = $data['deptFilter'];
+$invoiceStatus        = $data['invoiceStatus'];
+$startDate            = $data['startDate'];
+$endDate              = $data['endDate'];
+$customerOptions      = $data['customerOptions'];
+$branchesList         = $data['branchesList'];
+$hasSelection         = $data['hasSelection'];
+$invoices             = $data['invoices'];
+$settlements          = $data['settlements'];
+$totalInvoices        = $data['totalInvoices'];
+$totalProductsQty     = $data['totalProductsQty'];
+$totalInvoiced        = $data['totalInvoiced'];
+$invoicePayments      = $data['invoicePayments'];
+$invoiceDues          = $data['invoiceDues'];
+$debtSettlements      = $data['debtSettlements'];
+$netBalanceDue        = $data['netBalanceDue'];
+$selectedCustomerInfo = $data['selectedCustomerInfo'];
 
 // Export Excel CSV
 if (($_GET['export'] ?? '') === 'csv') {
@@ -272,7 +45,7 @@ if (($_GET['export'] ?? '') === 'csv') {
 
 require_once __DIR__ . '/includes/sidebar.php';
 
-$exportUrl = 'customer_history_report.php?' . http_build_query(array_filter([
+$baseQueryParams = array_filter([
     'branch'      => $currentBranch,
     'customer_id' => $customerId ?: null,
     'q'           => $searchQuery !== '' ? $searchQuery : null,
@@ -280,11 +53,45 @@ $exportUrl = 'customer_history_report.php?' . http_build_query(array_filter([
     'inv_status'  => $invoiceStatus !== 'All Invoices' ? $invoiceStatus : null,
     'start_date'  => $startDate !== '' ? $startDate : null,
     'end_date'    => $endDate !== '' ? $endDate : null,
-    'export'      => 'csv',
-]));
+]);
+$exportUrl = 'customer_history_report.php?' . http_build_query($baseQueryParams + ['export' => 'csv']);
+$printUrl  = 'customer_history_print.php?' . http_build_query($baseQueryParams);
+$pdfUrl    = 'customer_history_print.php?' . http_build_query($baseQueryParams + ['autoprint' => '1']);
+$userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
 ?>
 
+<style>
+@page {
+    size: A4 portrait;
+    margin: 10mm;
+}
+@media print {
+    #main-sidebar,
+    header,
+    .no-print,
+    .screen-only {
+        display: none !important;
+    }
+    html, body {
+        background: #ffffff !important;
+        zoom: 1 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    main {
+        padding: 0 !important;
+        margin: 0 !important;
+    }
+    .print-statement {
+        display: block !important;
+        width: 100% !important;
+        color: #0f172a !important;
+    }
+}
+</style>
+
 <main class="flex-1 min-w-0 space-y-4">
+<div class="screen-only space-y-4">
     <!-- Top Page Heading matching Screenshot 1 -->
     <div class="flex flex-wrap items-center justify-between gap-3 no-print">
         <div>
@@ -311,21 +118,21 @@ $exportUrl = 'customer_history_report.php?' . http_build_query(array_filter([
                     <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
                     <span>Reset</span>
                 </a>
-                <button type="button" onclick="window.print()"
-                        class="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold flex items-center gap-1 cursor-pointer">
+                <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank"
+                   class="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold flex items-center gap-1">
                     <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                     <span>Print</span>
-                </button>
+                </a>
                 <a href="<?= htmlspecialchars($exportUrl) ?>"
                    class="px-3 py-1.5 rounded-lg border border-emerald-600/30 bg-white hover:bg-emerald-50 text-emerald-700 font-bold flex items-center gap-1">
                     <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
                     <span>Excel</span>
                 </a>
-                <button type="button" onclick="window.print()"
-                        class="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-bold flex items-center gap-1 cursor-pointer">
+                <a href="<?= htmlspecialchars($pdfUrl) ?>" target="_blank"
+                   class="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-bold flex items-center gap-1">
                     <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
                     <span>PDF</span>
-                </button>
+                </a>
             </div>
         </div>
 
@@ -570,6 +377,214 @@ $exportUrl = 'customer_history_report.php?' . http_build_query(array_filter([
             </div>
         </div>
     </div>
+</div>
+
+<!-- ═════════════ DEDICATED PRINTABLE A4 STATEMENT ═════════════ -->
+<div class="print-statement hidden bg-white text-slate-900 text-[11px] leading-snug space-y-4">
+    <!-- Statement Header -->
+    <div class="text-center space-y-1 pb-2.5 border-b-2 border-[#c00000]">
+        <h1 class="text-xl font-black text-[#c00000] tracking-wide uppercase">AMAANI ELECTRONICS</h1>
+        <p class="text-[11px] italic text-slate-600">Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</p>
+        <p class="text-[10px] font-semibold text-slate-700">
+            <span class="text-amber-500">&#9742;</span> Tel: 634547497 / 0634515815 &nbsp;|&nbsp;
+            <span class="text-emerald-600 font-bold">ZAAD: 509900</span> &nbsp;|&nbsp;
+            <span class="text-amber-600 font-bold">eDahab: 721118</span>
+        </p>
+    </div>
+
+    <div class="text-center">
+        <h2 class="text-sm font-black text-[#c00000] uppercase tracking-wider">CUSTOMER HISTORY &amp; SALES INVOICE STATEMENT</h2>
+    </div>
+
+    <!-- Customer Details Box -->
+    <div class="border border-[#c00000]/70 rounded-lg px-4 py-2.5 flex items-start justify-between gap-4">
+        <div class="space-y-1">
+            <p class="text-xs"><span class="font-bold">Customer Name:</span> <?= htmlspecialchars($selectedCustomerInfo['name']) ?></p>
+            <p class="text-[11px] text-slate-700">
+                <span class="font-bold">Phone:</span> <?= htmlspecialchars($selectedCustomerInfo['phone']) ?>
+                &nbsp;|&nbsp;
+                <span class="font-bold">Address:</span> <?= htmlspecialchars($selectedCustomerInfo['address']) ?>
+            </p>
+        </div>
+        <div class="text-right space-y-1">
+            <p class="text-xs">
+                <span class="font-bold">Current Outstanding Balance:</span>
+                <span class="font-black text-[#c00000]">$<?= number_format($netBalanceDue, 2) ?></span>
+            </p>
+            <p class="text-[11px] text-slate-600">
+                <span class="font-bold text-slate-800">Report Generated:</span> <?= date('d M Y, h:i A') ?>
+            </p>
+        </div>
+    </div>
+
+    <!-- 6-Column Bordered Summary Bar -->
+    <table class="w-full border-collapse border border-black text-center text-[11px]">
+        <thead>
+            <tr class="font-black bg-white border-b border-black">
+                <th class="py-1.5 px-2 border-r border-black">Total Invoices</th>
+                <th class="py-1.5 px-2 border-r border-black">Total Invoiced</th>
+                <th class="py-1.5 px-2 border-r border-black">Total Payment Made</th>
+                <th class="py-1.5 px-2 border-r border-black">Total Invoice Due</th>
+                <th class="py-1.5 px-2 border-r border-black">Debt Settlements</th>
+                <th class="py-1.5 px-2">Net Balance Due</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr class="font-black">
+                <td class="py-1.5 px-2 border-r border-black"><?= number_format($totalInvoices) ?></td>
+                <td class="py-1.5 px-2 border-r border-black">$<?= number_format($totalInvoiced, 2) ?></td>
+                <td class="py-1.5 px-2 border-r border-black">$<?= number_format($invoicePayments, 2) ?></td>
+                <td class="py-1.5 px-2 border-r border-black">$<?= number_format($invoiceDues, 2) ?></td>
+                <td class="py-1.5 px-2 border-r border-black">$<?= number_format($debtSettlements, 2) ?></td>
+                <td class="py-1.5 px-2">$<?= number_format($netBalanceDue, 2) ?></td>
+            </tr>
+        </tbody>
+    </table>
+
+    <!-- Section 1: Detailed Invoices & Products Taken -->
+    <div class="space-y-2.5 pt-1">
+        <h3 class="text-xs font-black text-[#c00000]">Detailed Invoices &amp; Products Taken</h3>
+
+        <?php if (empty($invoices)): ?>
+            <div class="border border-slate-300 rounded px-3 py-3 text-center text-slate-500 italic">
+                No sales invoices recorded for the selected criteria.
+            </div>
+        <?php else: ?>
+            <?php foreach ($invoices as $inv):
+                $invNet   = floatval($inv['net_total']);
+                $invPaid  = floatval($inv['paid_amount']);
+                $invDue   = floatval($inv['balance_amount']);
+                $itemCnt  = count($inv['items']);
+                $dtFmt    = !empty($inv['sale_datetime']) ? date('Y-m-d H:i', strtotime($inv['sale_datetime'])) : $inv['sale_date'];
+                $stUpper  = ($invDue <= 0.001) ? 'PAID' : (($invPaid > 0) ? 'PARTIAL' : 'DUE');
+            ?>
+                <div class="space-y-1" style="page-break-inside: avoid;">
+                    <div class="border border-red-300 bg-red-50/40 px-3 py-1.5 flex items-center justify-between text-[11px]">
+                        <div>
+                            <span class="font-black text-[#c00000]">Invoice Number: <?= htmlspecialchars($inv['invoice_number']) ?></span>
+                            <span class="mx-2 text-slate-400">|</span>
+                            <span><strong class="text-slate-700">Date:</strong> <?= htmlspecialchars($dtFmt) ?></span>
+                        </div>
+                        <div>
+                            <span><strong class="text-slate-700">Seller:</strong> <?= htmlspecialchars($inv['seller_name'] ?? 'Admin') ?></span>
+                            <span class="mx-2 text-slate-400">|</span>
+                            <span class="font-black <?= $invDue <= 0.001 ? 'text-emerald-700' : 'text-[#c00000]' ?>">Status: <?= $stUpper ?></span>
+                        </div>
+                    </div>
+
+                    <table class="w-full border-collapse border border-black text-[11px]">
+                        <thead>
+                            <tr class="font-black bg-white border-b border-black">
+                                <th class="py-1.5 px-2.5 text-center border-r border-black">Product Name</th>
+                                <th class="py-1.5 px-2.5 text-center border-r border-black w-20">Quantity</th>
+                                <th class="py-1.5 px-2.5 text-center border-r border-black w-24">Price</th>
+                                <th class="py-1.5 px-2.5 text-center border-r border-black w-24">Total</th>
+                                <th class="py-1.5 px-2.5 text-center border-r border-black w-24">Payment</th>
+                                <th class="py-1.5 px-2.5 text-center w-24">Due</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php if (empty($inv['items'])): ?>
+                                <tr class="border-b border-black">
+                                    <td colspan="6" class="py-1.5 px-2.5 text-center text-slate-500 italic">No itemized lines recorded.</td>
+                                </tr>
+                            <?php else: ?>
+                                <?php foreach ($inv['items'] as $idx => $it):
+                                    $rowTotal = floatval($it['line_total']);
+                                    if ($itemCnt === 1) {
+                                        $rowPay = '$' . number_format($invPaid, 2);
+                                        $rowDue = '$' . number_format($invDue, 2);
+                                    } else {
+                                        $rowPay = ($invNet > 0) ? '$' . number_format($invPaid * ($rowTotal / $invNet), 2) : '$0.00';
+                                        $rowDue = ($invNet > 0) ? '$' . number_format($invDue * ($rowTotal / $invNet), 2) : '$0.00';
+                                    }
+                                ?>
+                                    <tr class="border-b border-black">
+                                        <td class="py-1.5 px-2.5 border-r border-black"><?= htmlspecialchars($it['product_name']) ?></td>
+                                        <td class="py-1.5 px-2.5 text-center border-r border-black"><?= rtrim(rtrim(number_format(floatval($it['qty']), 2, '.', ''), '0'), '.') ?></td>
+                                        <td class="py-1.5 px-2.5 text-right border-r border-black">$<?= number_format(floatval($it['unit_price']), 2) ?></td>
+                                        <td class="py-1.5 px-2.5 text-right font-bold border-r border-black">$<?= number_format($rowTotal, 2) ?></td>
+                                        <td class="py-1.5 px-2.5 text-right font-bold border-r border-black"><?= $rowPay ?></td>
+                                        <td class="py-1.5 px-2.5 text-right font-bold"><?= $rowDue ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            <tr class="bg-slate-100 font-black">
+                                <td colspan="3" class="py-1.5 px-2.5 text-right border-r border-black">Invoice Total:</td>
+                                <td class="py-1.5 px-2.5 text-right border-r border-black">$<?= number_format($invNet, 2) ?></td>
+                                <td class="py-1.5 px-2.5 text-right border-r border-black">$<?= number_format($invPaid, 2) ?></td>
+                                <td class="py-1.5 px-2.5 text-right">$<?= number_format($invDue, 2) ?></td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            <?php endforeach; ?>
+
+            <!-- Grand Totals Bar -->
+            <table class="w-full border-collapse border border-black text-[11px] mt-2">
+                <tr class="font-black bg-white">
+                    <td class="py-1.5 px-3 text-right border-r border-black">Grand Totals (All Invoices):</td>
+                    <td class="py-1.5 px-2.5 text-right border-r border-black w-24">$<?= number_format($totalInvoiced, 2) ?></td>
+                    <td class="py-1.5 px-2.5 text-right border-r border-black w-24">$<?= number_format($invoicePayments, 2) ?></td>
+                    <td class="py-1.5 px-2.5 text-right w-24">$<?= number_format($invoiceDues, 2) ?></td>
+                </tr>
+            </table>
+        <?php endif; ?>
+    </div>
+
+    <!-- Section 2: Account Debt Settlements / Credit Clearance Payments -->
+    <div class="space-y-2 pt-2" style="page-break-inside: avoid;">
+        <h3 class="text-xs font-black text-[#c00000]">Account Debt Settlements / Credit Clearance Payments</h3>
+        <table class="w-full border-collapse border border-black text-[11px]">
+            <thead>
+                <tr class="font-black bg-white border-b border-black">
+                    <th class="py-1.5 px-2 text-left border-r border-black">Receipt #</th>
+                    <th class="py-1.5 px-2 text-center border-r border-black">Date</th>
+                    <th class="py-1.5 px-2 text-left border-r border-black">Payment Method</th>
+                    <th class="py-1.5 px-2 text-right border-r border-black">Previous Balance</th>
+                    <th class="py-1.5 px-2 text-right border-r border-black">Amount Paid</th>
+                    <th class="py-1.5 px-2 text-right border-r border-black">Balance After</th>
+                    <th class="py-1.5 px-2 text-left">Received By</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php if (empty($settlements)): ?>
+                    <tr>
+                        <td colspan="7" class="py-3 px-2 text-center text-slate-500 italic">No account debt settlements recorded.</td>
+                    </tr>
+                <?php else: ?>
+                    <?php foreach ($settlements as $st): ?>
+                        <tr class="border-b border-black last:border-b-0">
+                            <td class="py-1.5 px-2 font-semibold border-r border-black"><?= htmlspecialchars($st['payment_no']) ?></td>
+                            <td class="py-1.5 px-2 text-center border-r border-black"><?= htmlspecialchars($st['payment_date']) ?></td>
+                            <td class="py-1.5 px-2 border-r border-black"><?= htmlspecialchars($st['payment_method']) ?></td>
+                            <td class="py-1.5 px-2 text-right border-r border-black">$<?= number_format(floatval($st['previous_balance'] ?? 0), 2) ?></td>
+                            <td class="py-1.5 px-2 text-right font-bold border-r border-black">$<?= number_format(floatval($st['amount']), 2) ?></td>
+                            <td class="py-1.5 px-2 text-right font-bold border-r border-black">$<?= number_format(floatval($st['balance_after']), 2) ?></td>
+                            <td class="py-1.5 px-2"><?= htmlspecialchars($st['received_by'] ?? 'Admin') ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </tbody>
+        </table>
+    </div>
+
+    <!-- Bottom Statement Footer -->
+    <div class="pt-3 border-t border-slate-300 flex items-center justify-between text-[9px] text-slate-500">
+        <div>
+            <span class="font-black text-[#c00000]">AMAANI ELECTRONICS</span>
+            &bull; <span class="italic">Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</span>
+            <div class="mt-0.5 text-slate-600 font-semibold">
+                Tel: 634547497 / 0634515815 &nbsp;|&nbsp;
+                <span class="text-emerald-600 font-bold">ZAAD: 509900</span> &nbsp;|&nbsp;
+                <span class="text-amber-600 font-bold">eDahab: 721118</span>
+            </div>
+        </div>
+        <div class="text-right">
+            Generated: <?= date('d/m/Y h:i A') ?> &bull; User: <?= htmlspecialchars($userDisplay) ?>
+        </div>
+    </div>
+</div>
 </main>
 
 <script>

@@ -162,7 +162,7 @@ $buildUrl = static function (array $overrides) use ($currentBranch, $selectedCus
                     <i data-lucide="users" class="w-3.5 h-3.5 text-blue-600"></i>
                     <span>Select Customer From List</span>
                 </label>
-                <select name="customer_id" onchange="this.form.submit()"
+                <select name="customer_id" onchange="if (parseInt(this.value, 10) > 0) { window.location.href = 'customer_history_report.php?customer_id=' + encodeURIComponent(this.value) + '&branch=<?= urlencode($currentBranch) ?>'; } else { this.form.submit(); }"
                         class="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-white focus:border-emerald-600 outline-none font-medium text-slate-700">
                     <option value="0">-- All Customers with Balance --</option>
                     <?php foreach ($customerOptions as $co): ?>
@@ -255,7 +255,8 @@ $buildUrl = static function (array $overrides) use ($currentBranch, $selectedCus
                         <?php foreach ($pagedRows as $row): ?>
                             <tr class="hover:bg-slate-50/70">
                                 <td class="py-2.5 px-4 border-r border-slate-200">
-                                    <a href="payment_receipt.php?customer_id=<?= intval($row['id']) ?>"
+                                    <a href="customer_history_report.php?customer_id=<?= intval($row['id']) ?>&branch=<?= urlencode($currentBranch) ?>"
+                                       title="View Customer History Report"
                                        class="inline-flex items-center gap-1.5 font-bold text-blue-600 hover:text-blue-800 hover:underline">
                                         <span><?= htmlspecialchars($row['name']) ?></span>
                                         <i data-lucide="rotate-ccw" class="w-3 h-3 text-cyan-600"></i>
