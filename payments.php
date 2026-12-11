@@ -2,41 +2,11 @@
 require_once __DIR__ . '/config/db.php';
 $pdo = getDB();
 
-function safeRedirect($url) {
-    if (!headers_sent()) {
-        header("Location: " . $url);
-        exit;
-    } else {
-        echo "<script>window.location.href='" . addslashes($url) . "';</script>";
-        echo "<noscript><meta http-equiv='refresh' content='0;url=" . htmlspecialchars($url) . "'></noscript>";
-        exit;
-    }
-}
-
-// Handle Delete Payment (reverse credit record back to customer balance)
+$actionWarning = '';
 if (isset($_GET['delete_id'])) {
-    $delId = intval($_GET['delete_id']);
-    $pStmt = $pdo->prepare("SELECT customer_name, amount, discount FROM payments WHERE id = ?");
-    $pStmt->execute([$delId]);
-    $pRow = $pStmt->fetch(PDO::FETCH_ASSOC);
-    if ($pRow) {
-        $reverseAmt = floatval($pRow['amount']) + floatval($pRow['discount']);
-        if ($reverseAmt > 0 && !empty($pRow['customer_name'])) {
-            $pdo->prepare("UPDATE customers SET balance = balance + ? WHERE name = ?")->execute([$reverseAmt, $pRow['customer_name']]);
-        }
-    }
-    $delStmt = $pdo->prepare("DELETE FROM payments WHERE id = ?");
-    $delStmt->execute([$delId]);
-    safeRedirect("payments.php?deleted=1");
-}
-
-// Handle Delete Debtor Balance (clear unpaid debt record)
-if (isset($_GET['clear_debt_id'])) {
-    $custId = intval($_GET['clear_debt_id']);
-    if ($custId > 0) {
-        $pdo->prepare("UPDATE customers SET balance = 0.00 WHERE id = ?")->execute([$custId]);
-    }
-    safeRedirect("payments.php?deleted=1");
+    $actionWarning = 'Posted payments cannot be deleted from this page because they are part of the financial ledger. No records were changed.';
+} elseif (isset($_GET['clear_debt_id'])) {
+    $actionWarning = 'Outstanding balances cannot be cleared without a recorded financial adjustment. No records were changed.';
 }
 
 require_once __DIR__ . '/includes/header.php';
@@ -46,9 +16,6 @@ $successMsg = '';
 
 if (isset($_GET['success'])) {
     $successMsg = "Lacag-bixinta deynta si guul leh ayaa loo diiwaangeliyay (Payment saved successfully).";
-}
-if (isset($_GET['deleted'])) {
-    $successMsg = "Lacag-bixinta waa la tirtiray (Payment deleted successfully).";
 }
 
 // Fetch all unique customers and users for filter dropdowns
@@ -184,6 +151,11 @@ $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
         <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-between">
             <span><?= htmlspecialchars($successMsg) ?></span>
             <button onclick="this.parentElement.remove()" class="text-emerald-500 hover:text-emerald-800">×</button>
+        </div>
+    <?php endif; ?>
+    <?php if (!empty($actionWarning)): ?>
+        <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+            <?= htmlspecialchars($actionWarning) ?>
         </div>
     <?php endif; ?>
 

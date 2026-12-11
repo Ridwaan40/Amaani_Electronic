@@ -72,6 +72,25 @@ $allCustomers = $pdo->query(
     "SELECT id, name, phone, current_balance AS balance, address "
     . "FROM customers WHERE deleted_at IS NULL ORDER BY name ASC"
 )->fetchAll(PDO::FETCH_ASSOC);
+$paymentBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
+$paymentMethods = [];
+if ($paymentBranchId > 0) {
+    $paymentMethodsStatement = $pdo->prepare(
+        "SELECT pm.code, pm.name, pm.requires_reference "
+        . "FROM payment_methods pm "
+        . "WHERE pm.status = 'active' AND EXISTS ("
+        . "SELECT 1 FROM financial_accounts fa "
+        . "WHERE fa.payment_method_id = pm.id AND fa.status = 'active' "
+        . "AND (fa.branch_id = ? OR fa.branch_id IS NULL)"
+        . ") ORDER BY pm.name"
+    );
+    $paymentMethodsStatement->execute([$paymentBranchId]);
+    $paymentMethods = $paymentMethodsStatement->fetchAll(PDO::FETCH_ASSOC);
+}
+$paymentMethodsByCode = [];
+foreach ($paymentMethods as $paymentMethod) {
+    $paymentMethodsByCode[(string) $paymentMethod['code']] = $paymentMethod;
+}
 
 $prefillCustId = intval($_GET['customer_id'] ?? $_POST['customer_id'] ?? 0);
 $prefillCust = null;
@@ -87,7 +106,12 @@ $formCustomerPhone = trim($_POST['customer_phone'] ?? ($prefillCust['phone'] ?? 
 $formDiscount = $_POST['discount'] ?? '0';
 $formPaidAmount = $_POST['paid_amount'] ?? '0.00';
 $formPaymentDate = $_POST['payment_date'] ?? date('Y-m-d');
-$formPaymentMethod = $_POST['payment_method'] ?? 'Zaad Services';
+$postedPaymentMethod = $_POST['payment_method'] ?? null;
+$formPaymentMethod = is_string($postedPaymentMethod)
+    ? $postedPaymentMethod
+    : (string) ($paymentMethodsByCode['zaad']['code'] ?? $paymentMethodsByCode['cash']['code'] ?? ($paymentMethods[0]['code'] ?? ''));
+$postedReferenceNo = $_POST['reference_no'] ?? '';
+$formReferenceNo = is_string($postedReferenceNo) ? $postedReferenceNo : '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
     $customerId = intval($_POST['customer_id'] ?? 0);
@@ -95,16 +119,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
     $discountInput = $_POST['discount'] ?? '0';
     $paidInput = $_POST['paid_amount'] ?? '0';
     $payDate = trim($_POST['payment_date'] ?? date('Y-m-d'));
-    $payMethod = trim($_POST['payment_method'] ?? 'Zaad Services');
+    $rawPayMethod = $_POST['payment_method'] ?? null;
+    $payMethod = is_string($rawPayMethod) ? trim($rawPayMethod) : '';
+    $rawReferenceNo = $_POST['reference_no'] ?? '';
+    $referenceNo = is_string($rawReferenceNo) ? trim($rawReferenceNo) : '';
     $branchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
     $userId = (int) ($_SESSION['user']['id'] ?? 0);
-    $methodCodes = [
-        'Zaad Services' => 'zaad',
-        'Cash On Hand' => 'cash',
-        'E-Dahab' => 'edahab',
-        'EVC Plus' => 'evc',
-        'Bank Transfer' => 'bank',
-    ];
 
     if ($customerId <= 0 && $customerName !== '') {
         $customerMatch = $pdo->prepare(
@@ -128,7 +148,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
         $errorMsg = 'Fadlan dooro ama qor macmiilka (Customer Name is required).';
     } elseif ($branchId <= 0 || $userId <= 0) {
         $errorMsg = 'Xogta laanta ama isticmaalaha ayaa maqan (Missing branch or user session).';
-    } elseif (!isset($methodCodes[$payMethod])) {
+    } elseif (!isset($paymentMethodsByCode[$payMethod])) {
         $errorMsg = 'Habka lacag-bixinta lama aqoonsan (Select a valid payment method).';
     } elseif ($payDate === '') {
         $errorMsg = 'Fadlan dooro taariikh sax ah (Payment date is required).';
@@ -192,17 +212,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
                 . "AND (fa.branch_id = ? OR fa.branch_id IS NULL) "
                 . "ORDER BY (fa.branch_id = ?) DESC, fa.is_main DESC, fa.id LIMIT 1 FOR UPDATE"
             );
-            $accountStmt->execute([$methodCodes[$payMethod], $branchId, $branchId]);
+            $accountStmt->execute([$payMethod, $branchId, $branchId]);
             $account = $accountStmt->fetch(PDO::FETCH_ASSOC);
             if (!$account) {
                 throw new InvalidArgumentException('No active financial account is configured for this payment method and branch.');
             }
 
-            $referenceNo = trim($_POST['reference_no'] ?? '');
             if ((bool) $account['requires_reference'] && $referenceNo === '') {
                 throw new InvalidArgumentException(
-                    'This payment method requires a transaction reference. Select Cash On Hand; this form has no reference field.'
+                    'Enter the transaction reference required by this payment method.'
                 );
+            }
+            if (strlen($referenceNo) > 60) {
+                throw new InvalidArgumentException('Transaction reference must be no more than 60 characters.');
             }
 
             $glStmt = $pdo->prepare(
@@ -475,20 +497,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
                 </div>
                 <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">Payment Method</label>
-                    <select name="payment_method" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-red-600 outline-none transition-all cursor-pointer">
+                    <select name="payment_method" id="payment_method" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-red-600 outline-none transition-all cursor-pointer">
                         <option value="">Select Payment Method</option>
-                        <option value="Zaad Services" <?= $formPaymentMethod === 'Zaad Services' ? 'selected' : '' ?>>Zaad Services</option>
-                        <option value="Cash On Hand" <?= $formPaymentMethod === 'Cash On Hand' ? 'selected' : '' ?>>Cash On Hand</option>
-                        <option value="E-Dahab" <?= $formPaymentMethod === 'E-Dahab' ? 'selected' : '' ?>>E-Dahab</option>
-                        <option value="EVC Plus" <?= $formPaymentMethod === 'EVC Plus' ? 'selected' : '' ?>>EVC Plus</option>
-                        <option value="Bank Transfer" <?= $formPaymentMethod === 'Bank Transfer' ? 'selected' : '' ?>>Bank Transfer</option>
+                        <?php foreach ($paymentMethods as $paymentMethod): ?>
+                        <option
+                            value="<?= htmlspecialchars((string) $paymentMethod['code'], ENT_QUOTES, 'UTF-8') ?>"
+                            data-requires-reference="<?= (int) $paymentMethod['requires_reference'] ?>"
+                            <?= $formPaymentMethod === $paymentMethod['code'] ? 'selected' : '' ?>
+                        ><?= htmlspecialchars((string) $paymentMethod['name'], ENT_QUOTES, 'UTF-8') ?></option>
+                        <?php endforeach; ?>
                     </select>
+                    <?php if (!$paymentMethods): ?>
+                    <p class="mt-1 text-[11px] font-semibold text-red-600">No active payment methods have a financial account configured for this branch.</p>
+                    <?php endif; ?>
                 </div>
+            </div>
+
+            <div id="payment-reference-field" class="hidden">
+                <label for="reference_no" class="block text-xs font-bold text-slate-700 mb-1.5">
+                    Transaction Reference <span class="text-red-500">*</span>
+                </label>
+                <input
+                    type="text"
+                    name="reference_no"
+                    id="reference_no"
+                    maxlength="60"
+                    value="<?= htmlspecialchars($formReferenceNo, ENT_QUOTES, 'UTF-8') ?>"
+                    autocomplete="off"
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-red-600 outline-none transition-all"
+                >
+                <p class="mt-1 text-[11px] text-slate-500">Enter the transaction ID for the selected mobile money or bank payment.</p>
             </div>
 
             <!-- Buttons matching Image 2 -->
             <div class="flex items-center gap-2.5 pt-2">
-                <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#c00000] hover:bg-red-700 text-white font-black text-xs shadow-md transition-colors cursor-pointer">
+                <button type="submit" <?= !$paymentMethods ? 'disabled' : '' ?> class="px-5 py-2.5 rounded-xl bg-[#c00000] hover:bg-red-700 text-white font-black text-xs shadow-md transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50">
                     Save Payment
                 </button>
                 <a href="payments.php" class="px-5 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-700 font-bold text-xs transition-colors">
@@ -575,6 +618,18 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
     onCustomerChange(customerSelect);
+
+    const paymentMethodSelect = document.getElementById('payment_method');
+    const referenceField = document.getElementById('payment-reference-field');
+    const referenceInput = document.getElementById('reference_no');
+    function updatePaymentReferenceField() {
+        const selectedOption = paymentMethodSelect.options[paymentMethodSelect.selectedIndex];
+        const requiresReference = selectedOption && selectedOption.dataset.requiresReference === '1';
+        referenceField.classList.toggle('hidden', !requiresReference);
+        referenceInput.required = Boolean(requiresReference);
+    }
+    paymentMethodSelect.addEventListener('change', updatePaymentReferenceField);
+    updatePaymentReferenceField();
 });
 </script>
 

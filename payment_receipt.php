@@ -1,6 +1,9 @@
 <?php
+require_once __DIR__ . '/backend/bootstrap.php';
 require_once __DIR__ . '/config/db.php';
 $pdo = getDB();
+$currentUser = ErpAuth::requireUser();
+$authDb = erp_db();
 
 $paymentId  = intval($_GET['id'] ?? 0);
 $customerId = intval($_GET['customer_id'] ?? 0);
@@ -9,63 +12,52 @@ $receipt = null;
 $isUnpaidStatement = false;
 
 if ($paymentId > 0) {
-    if (defined('DB_NAME') && DB_NAME === 'erp') {
-        $stmt = $pdo->prepare("
-            SELECT cp.*,
-                   COALESCE(pm.name, 'Cash On Hand') AS payment_method,
-                   COALESCE(c.name, 'Customer') AS cust_name,
-                   COALESCE(c.phone, '') AS cust_phone,
-                   COALESCE(u.full_name, u.username, 'Admin') AS received_by,
-                   COALESCE(b.name, 'Boorama Branch') AS branch_name
-            FROM customer_payments cp
-            LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
-            LEFT JOIN customers c ON c.id = cp.customer_id
-            LEFT JOIN users u ON u.id = cp.created_by
-            LEFT JOIN branches b ON b.id = cp.branch_id
-            WHERE cp.id = ?
-        ");
-        $stmt->execute([$paymentId]);
-        $p = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($p) {
-            $receipt = [
-                'receipt_no'   => $p['payment_no'] ?: ('#' . $p['id']),
-                'date'         => !empty($p['payment_date']) ? date('d/m/Y', strtotime($p['payment_date'])) : date('d/m/Y'),
-                'method'       => $p['payment_method'],
-                'cust_name'    => $p['cust_name'],
-                'cust_phone'   => $p['cust_phone'] ?: '—',
-                'received_by'  => $p['received_by'],
-                'branch'       => $p['branch_name'],
-                'prev_balance' => floatval($p['previous_balance']),
-                'discount'     => floatval($p['discount_amount']),
-                'amount_paid'  => floatval($p['amount']),
-                'rem_balance'  => floatval($p['balance_after']),
-            ];
-        }
-    } else {
-    $stmt = $pdo->prepare("SELECT * FROM payments WHERE id = ?");
+    $stmt = $pdo->prepare(
+        "SELECT cp.id, cp.payment_no, cp.branch_id, cp.payment_date, cp.amount, cp.discount_amount, "
+        . "cp.previous_balance, cp.balance_after, c.name AS customer_name, c.phone AS customer_phone, "
+        . "u.full_name AS received_by, b.name AS branch_name, pm.name AS payment_method "
+        . "FROM customer_payments cp "
+        . "JOIN customers c ON c.id = cp.customer_id "
+        . "LEFT JOIN users u ON u.id = cp.created_by "
+        . "JOIN branches b ON b.id = cp.branch_id "
+        . "LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id "
+        . "WHERE cp.id = ? AND cp.direction = 'in' AND cp.purpose = 'debt_collection' "
+        . "AND cp.status = 'posted' LIMIT 1"
+    );
     $stmt->execute([$paymentId]);
     $p = $stmt->fetch(PDO::FETCH_ASSOC);
     if ($p) {
+        ErpAuth::requirePermission($authDb, 'customer_payments.view', (int) $p['branch_id']);
         $receipt = [
-            'receipt_no'   => !empty($p['invoice_number']) ? $p['invoice_number'] : ('#' . ($p['id'] + 349)),
-            'date'         => !empty($p['paid_at']) ? date('d/m/Y', strtotime($p['paid_at'])) : date('d/m/Y'),
-            'method'       => $p['payment_method'] ?: 'Cash On Hand',
+            'receipt_no'   => $p['payment_no'],
+            'date'         => date('d/m/Y', strtotime($p['payment_date'])),
+            'method'       => $p['payment_method'] ?: 'Unknown',
             'cust_name'    => $p['customer_name'] ?: 'Customer',
             'cust_phone'   => $p['customer_phone'] ?: '—',
-            'received_by'  => $p['created_user'] ?: 'Admin',
-            'branch'       => $p['department'] ?: 'Boorama Branch',
+            'received_by'  => $p['received_by'] ?: 'System',
+            'branch'       => $p['branch_name'],
             'prev_balance' => floatval($p['previous_balance']),
-            'discount'     => floatval($p['discount']),
+            'discount'     => floatval($p['discount_amount']),
             'amount_paid'  => floatval($p['amount']),
-            'rem_balance'  => floatval($p['remaining_balance']),
+            'rem_balance'  => floatval($p['balance_after']),
         ];
     }
-    }
 } elseif ($customerId > 0) {
-    $stmt = $pdo->prepare("SELECT * FROM customers WHERE id = ?");
+    $stmt = $pdo->prepare(
+        'SELECT c.id, c.name, c.phone, c.current_balance, '
+        . 'b.id AS branch_id, b.name AS branch_name '
+        . 'FROM customers c LEFT JOIN branches b ON b.id = c.home_branch_id '
+        . 'WHERE c.id = ? AND c.deleted_at IS NULL LIMIT 1'
+    );
     $stmt->execute([$customerId]);
     $c = $stmt->fetch(PDO::FETCH_ASSOC);
     if ($c) {
+        $branchId = (int) ($c['branch_id'] ?: ($currentUser['branch_id'] ?? 0));
+        if ($branchId <= 0) {
+            http_response_code(403);
+            exit('Forbidden');
+        }
+        ErpAuth::requirePermission($authDb, 'customers.view', $branchId);
         $isUnpaidStatement = true;
         $bal = floatval($c['current_balance'] ?? ($c['balance'] ?? 0));
         $receipt = [
@@ -75,7 +67,7 @@ if ($paymentId > 0) {
             'cust_name'    => $c['name'],
             'cust_phone'   => $c['phone'] ?: '—',
             'received_by'  => 'System',
-            'branch'       => 'Boorama Branch',
+            'branch'       => $c['branch_name'] ?: ($currentUser['branch'] ?? '—'),
             'prev_balance' => $bal,
             'discount'     => 0.00,
             'amount_paid'  => 0.00,

@@ -12,6 +12,10 @@ $navCanViewUsers = $navBranchId > 0
     && ErpAuth::hasPermission(erp_db(), (int) ($navUser['id'] ?? 0), $navBranchId, 'users.view');
 $navCanViewRoles = $navBranchId > 0
     && ErpAuth::hasPermission(erp_db(), (int) ($navUser['id'] ?? 0), $navBranchId, 'roles.view');
+$navCanViewBranches = $navBranchId > 0
+    && ErpAuth::hasPermission(erp_db(), (int) ($navUser['id'] ?? 0), $navBranchId, 'branches.view');
+$navCanViewSettings = $navBranchId > 0
+    && ErpAuth::hasPermission(erp_db(), (int) ($navUser['id'] ?? 0), $navBranchId, 'settings.view');
 
 // Quick helper for active state
 function navActive($page, $currentPage) {
@@ -536,6 +540,31 @@ $isSalesTransOpen = in_array($currentPage, ['create_sales.php', 'sales_items.php
             </span>
             <i data-lucide="chevron-right" class="w-3.5 h-3.5 text-slate-500 group-hover:text-slate-300"></i>
         </a>
+
+        <?php if ($navCanViewBranches || $navCanViewSettings): ?>
+        <div
+            class="sidebar-section-title pt-4 pb-1 px-3 text-[10px] font-black uppercase text-amber-500/90 tracking-wider">
+            Company Administration
+        </div>
+        <?php if ($navCanViewBranches): ?>
+        <a href="branches.php?branch_id=<?= $navBranchId ?>"
+            class="flex items-center justify-between px-3 py-2 rounded-xl transition-all group <?= navActive('branches.php', $currentPage) ?>">
+            <span class="flex items-center gap-3">
+                <i data-lucide="git-branch" class="w-4 h-4 <?= navIconColor('branches.php', $currentPage) ?>"></i>
+                <span>Branches</span>
+            </span>
+        </a>
+        <?php endif; ?>
+        <?php if ($navCanViewSettings): ?>
+        <a href="settings.php?branch_id=<?= $navBranchId ?>"
+            class="flex items-center justify-between px-3 py-2 rounded-xl transition-all group <?= navActive('settings.php', $currentPage) ?>">
+            <span class="flex items-center gap-3">
+                <i data-lucide="settings-2" class="w-4 h-4 <?= navIconColor('settings.php', $currentPage) ?>"></i>
+                <span>Company Settings</span>
+            </span>
+        </a>
+        <?php endif; ?>
+        <?php endif; ?>
 
         <?php if ($navCanViewUsers || $navCanViewRoles): ?>
         <div

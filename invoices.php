@@ -1058,7 +1058,13 @@ function submitEditSaleForm(e) {
     fetch('api/edit_sale_item.php', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, product_name: productName, qty, sold_price: soldPrice })
+        body: JSON.stringify({
+            id,
+            product_name: productName,
+            qty,
+            sold_price: soldPrice,
+            csrf_token: <?= json_encode(ErpSecurity::csrfToken()) ?>
+        })
     })
     .then(r => r.json())
     .then(res => {
