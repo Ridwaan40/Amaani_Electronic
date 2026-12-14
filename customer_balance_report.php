@@ -54,24 +54,25 @@ if ($selectedCustId > 0) {
 }
 
 $joinSql = $isErp ? "LEFT JOIN branches b ON b.id = c.home_branch_id" : "";
-$stmt = $pdo->prepare("
-    SELECT c.id, c.code, c.name, COALESCE(c.phone, '0') AS phone,
-           COALESCE(c.address, 'Boorama') AS address, {$balCol} AS balance
-    FROM customers c
-    {$joinSql}
-    WHERE " . implode(' AND ', $where) . "
-    ORDER BY {$orderExpr}
-");
-$stmt->execute($params);
-$allCustomers = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$fromSql = "FROM customers c {$joinSql}";
+$whereSql = implode(' AND ', $where);
+$countStmt = $pdo->prepare("SELECT COUNT(*) {$fromSql} WHERE {$whereSql}");
+$countStmt->execute($params);
+$totalCount = (int) $countStmt->fetchColumn();
 
-$totalBalance = 0.00;
-foreach ($allCustomers as $c) {
-    $totalBalance += floatval($c['balance']);
-}
+$balanceStmt = $pdo->prepare("SELECT COALESCE(SUM({$balCol}), 0) {$fromSql} WHERE {$whereSql}");
+$balanceStmt->execute($params);
+$totalBalance = (float) $balanceStmt->fetchColumn();
+
+$selectSql = "SELECT c.id, c.code, c.name, COALESCE(c.phone, '0') AS phone, "
+    . "COALESCE(c.address, 'Boorama') AS address, {$balCol} AS balance "
+    . "{$fromSql} WHERE {$whereSql} ORDER BY {$orderExpr}";
 
 // Handle Excel/CSV download before rendering layout
 if (($_GET['export'] ?? '') === 'csv') {
+    $exportStmt = $pdo->prepare($selectSql);
+    $exportStmt->execute($params);
+    $allCustomers = $exportStmt->fetchAll(PDO::FETCH_ASSOC);
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="customer_balances_' . date('Y-m-d') . '.csv"');
     $out = fopen('php://output', 'w');
@@ -91,13 +92,10 @@ if (($_GET['export'] ?? '') === 'csv') {
 
 require_once __DIR__ . '/includes/sidebar.php';
 
-$totalCount  = count($allCustomers);
-$totalPages  = max(1, (int) ceil($totalCount / $perPage));
-$page        = min($page, $totalPages);
-$offset      = ($page - 1) * $perPage;
-$pagedRows   = array_slice($allCustomers, $offset, $perPage);
-$showingFrom = $totalCount > 0 ? ($offset + 1) : 0;
-$showingTo   = min($totalCount, $offset + count($pagedRows));
+$page = 1;
+$initialStmt = $pdo->prepare($selectSql . ' LIMIT 80');
+$initialStmt->execute($params);
+$pagedRows = $initialStmt->fetchAll(PDO::FETCH_ASSOC);
 $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
 
 $buildUrl = static function (array $overrides) use ($currentBranch, $selectedCustId, $searchQuery, $perPageRaw, $sortCol, $sortDir, $page): string {
@@ -201,22 +199,9 @@ $buildUrl = static function (array $overrides) use ($currentBranch, $selectedCus
 
         <!-- Table Top Controls -->
         <div class="flex flex-wrap items-center justify-between gap-3 text-xs no-print">
-            <div class="flex items-center gap-2 text-slate-600 font-medium">
-                <span>Show per page :</span>
-                <span>Show</span>
-                <select onchange="window.location.href=this.value"
-                        class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold outline-none">
-                    <?php foreach (['10' => '10', '25' => '25', '50' => '50', 'all' => 'All'] as $pv => $pl): ?>
-                        <option value="<?= htmlspecialchars($buildUrl(['per_page' => $pv, 'page' => 1])) ?>" <?= (string)$perPageRaw === $pv ? 'selected' : '' ?>>
-                            <?= $pl ?>
-                        </option>
-                    <?php endforeach; ?>
-                </select>
-                <span>entries</span>
-            </div>
-
+            <span class="text-slate-500 font-medium">Customer balances matching the selected filters</span>
             <div>
-                <input type="text" id="live-balance-search" onkeyup="filterBalanceRows(this.value)" placeholder="Search in table..."
+                <input type="text" id="live-balance-search" placeholder="Search in table..."
                        class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-emerald-600 w-56">
             </div>
         </div>
@@ -286,23 +271,8 @@ $buildUrl = static function (array $overrides) use ($currentBranch, $selectedCus
 
         <!-- Pagination Row -->
         <div class="flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500 font-medium no-print">
-            <div>
-                Showing <?= $showingFrom ?> to <?= $showingTo ?> of <?= $totalCount ?> customers
-            </div>
-            <?php if ($totalPages > 1): ?>
-                <div class="flex items-center gap-1">
-                    <a href="<?= htmlspecialchars($buildUrl(['page' => max(1, $page - 1)])) ?>"
-                       class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-bold">&lt;</a>
-                    <?php for ($p = 1; $p <= $totalPages; $p++): ?>
-                        <a href="<?= htmlspecialchars($buildUrl(['page' => $p])) ?>"
-                           class="px-3 py-1.5 rounded-lg border font-bold <?= $p === $page ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700' ?>">
-                            <?= $p ?>
-                        </a>
-                    <?php endfor; ?>
-                    <a href="<?= htmlspecialchars($buildUrl(['page' => min($totalPages, $page + 1)])) ?>"
-                       class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-bold">&gt;</a>
-                </div>
-            <?php endif; ?>
+            <span id="balance-report-list-info"></span>
+            <button type="button" id="balance-report-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more</button>
         </div>
 
         <!-- Bottom Report Footer Strip -->
@@ -325,16 +295,63 @@ $buildUrl = static function (array $overrides) use ($currentBranch, $selectedCus
     </div>
 </main>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
-function filterBalanceRows(query) {
-    const q = query.toLowerCase().trim();
-    const rows = document.querySelectorAll('#balance-report-tbody tr');
-    rows.forEach(tr => {
-        if (tr.children.length === 1) return;
-        const txt = tr.textContent.toLowerCase();
-        tr.style.display = txt.includes(q) ? '' : 'none';
-    });
+function escapeBalanceReportValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
 }
+
+function renderBalanceReportRow(customer) {
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70';
+    row.innerHTML = `
+        <td class="py-2.5 px-4 border-r border-slate-200"><a href="customer_history_report.php?customer_id=${Number(customer.id)}&branch=${encodeURIComponent(<?= json_encode($currentBranch, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>)}" title="View Customer History Report" class="inline-flex items-center gap-1.5 font-bold text-blue-600 hover:text-blue-800 hover:underline"><span>${escapeBalanceReportValue(customer.name)}</span><i data-lucide="rotate-ccw" class="w-3 h-3 text-cyan-600"></i></a></td>
+        <td class="py-2.5 px-4 text-slate-600 font-mono border-r border-slate-200">${escapeBalanceReportValue(customer.phone || '0')}</td>
+        <td class="py-2.5 px-4 text-slate-600 border-r border-slate-200">${escapeBalanceReportValue(customer.address || 'Boorama')}</td>
+        <td class="py-2.5 px-4 font-mono font-bold text-slate-900">$${Number(customer.balance || 0).toFixed(2)}</td>`;
+    return row;
+}
+
+const balanceReportList = window.initLazyList({
+    endpoint: 'api/list_customer_balances.php',
+    cacheNamespace: 'customer_balance_report',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'balance-report-tbody',
+    infoId: 'balance-report-list-info',
+    buttonId: 'balance-report-load-more',
+    initialCount: <?= count($pagedRows) ?>,
+    total: <?= $totalCount ?>,
+    hasMore: <?= $totalCount > count($pagedRows) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'branch' => $currentBranch,
+        'customer_id' => $selectedCustId,
+        'q' => $searchQuery,
+        'sort' => $sortCol,
+        'dir' => strtolower($sortDir),
+        'table_search' => '',
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderBalanceReportRow,
+    onRows: () => window.lucide?.createIcons(),
+    onError: (error) => alert(`Could not load more customer balances: ${error.message}`),
+});
+
+let balanceSearchTimer;
+document.getElementById('live-balance-search')?.addEventListener('input', (event) => {
+    window.clearTimeout(balanceSearchTimer);
+    balanceSearchTimer = window.setTimeout(() => {
+        const params = {
+            branch: <?= json_encode($currentBranch, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+            customer_id: <?= $selectedCustId ?>,
+            q: <?= json_encode($searchQuery, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+            sort: <?= json_encode($sortCol, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+            dir: <?= json_encode(strtolower($sortDir), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+            table_search: event.target.value,
+        };
+        balanceReportList?.reset(params);
+    }, 250);
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

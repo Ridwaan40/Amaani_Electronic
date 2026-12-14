@@ -266,6 +266,9 @@ function submitPayment(e) {
             btn.disabled = false;
             btn.innerHTML = 'Confirm Settlement';
             if (data.success) {
+                if (typeof window.clearLazyListCache === 'function') {
+                    window.clearLazyListCache('customers');
+                }
                 showToast('Settlement Recorded', `Payment of $${data.amount} recorded for ${data.invoiceNumber}.`,
                     'success');
                 closePaymentModal();

@@ -159,18 +159,14 @@ $totalCustomerDues = $pdo->query("
 // Fetch technicians for filter
 $allTechnicians = $pdo->query("SELECT id, full_name AS name FROM technicians ORDER BY full_name ASC")->fetchAll(PDO::FETCH_ASSOC);
 
-// Count for pagination
+// Count for the active filters
 $countStmt = $pdo->prepare(
     "SELECT COUNT(*) FROM repair_jobs j "
     . "LEFT JOIN customers c ON c.id = j.customer_id WHERE $whereSql"
 );
 $countStmt->execute($params);
-$totalRows = $countStmt->fetchColumn();
-
-$perPage = 10;
-$page = max(1, intval($_GET['page'] ?? 1));
-$totalPages = ceil($totalRows / $perPage);
-$offset = ($page - 1) * $perPage;
+$totalRows = (int) $countStmt->fetchColumn();
+$offset = 0;
 
 // Fetch jobs with spare parts count
 $query = "
@@ -202,7 +198,7 @@ $query = "
     ) payments ON payments.repair_job_id = j.id
     WHERE $whereSql
     ORDER BY j.id DESC
-    LIMIT $perPage OFFSET $offset
+    LIMIT 80
 ";
 $stmt = $pdo->prepare($query);
 $stmt->execute($params);
@@ -299,6 +295,7 @@ $repairJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
     <!-- Filter Bar matching Screenshot 3 -->
     <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-4">
         <form method="GET" action="repairs.php" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end text-xs">
+            <input type="hidden" name="search" value="<?= htmlspecialchars($searchTerm) ?>">
             <!-- 1. Status Workflow -->
             <div>
                 <label class="block font-bold text-slate-700 mb-1">Status Workflow</label>
@@ -358,11 +355,13 @@ $repairJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
         <!-- Sub-header with search -->
         <div class="p-3 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
             <div class="text-slate-500 font-medium">
-                Show per page: <span class="font-bold text-slate-700">10 entries</span>
+                Records load in chunks of 80
             </div>
             <form method="GET" action="repairs.php" class="flex items-center gap-2">
                 <input type="hidden" name="status" value="<?= htmlspecialchars($filterStatus) ?>">
                 <input type="hidden" name="technician" value="<?= $filterTech ?>">
+                <input type="hidden" name="start_date" value="<?= htmlspecialchars($filterStart) ?>">
+                <input type="hidden" name="end_date" value="<?= htmlspecialchars($filterEnd) ?>">
                 <label class="font-medium text-slate-500">Search:</label>
                 <input type="text" name="search" value="<?= htmlspecialchars($searchTerm) ?>" placeholder="Search job, customer, device..."
                        class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs focus:border-[#c00000] outline-none">
@@ -385,7 +384,7 @@ $repairJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
                         <th class="py-3 px-3 text-right">Actions</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="repairs-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($repairJobs)): ?>
                         <tr>
                             <td colspan="10" class="py-10 text-center text-slate-400 font-medium">
@@ -462,10 +461,10 @@ $repairJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
                                 <!-- Status (Dropdown to update status easily) -->
                                 <td class="py-3.5 px-3 text-center">
-                                    <form method="POST" action="repairs.php">
+                                    <form method="POST" action="repairs.php" data-repair-status-form>
                                         <input type="hidden" name="update_job_status" value="1">
                                         <input type="hidden" name="job_id" value="<?= $job['id'] ?>">
-                                        <select name="new_status" onchange="this.form.submit()"
+                                        <select name="new_status" onchange="clearRepairListCaches(); this.form.submit()"
                                                 class="px-2 py-1 rounded-full text-[10px] font-black cursor-pointer outline-none border transition-all
                                                 <?= $status === 'Ready' ? 'bg-emerald-600 text-white border-emerald-600' : '' ?>
                                                 <?= $status === 'Received' ? 'bg-amber-400 text-slate-900 border-amber-400' : '' ?>
@@ -516,7 +515,7 @@ $repairJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
                                         </a>
                                         <!-- Delete -->
                                         <a href="repairs.php?delete_id=<?= $job['id'] ?>" 
-                                           onclick="return confirm('Ma hubtaa inaad tirtirto ticket-kan dayactirka ah?');"
+                                           onclick="if (!confirm('Ma hubtaa inaad tirtirto ticket-kan dayactirka ah?')) return false; clearRepairListCaches();"
                                            class="w-7 h-7 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center transition-colors" title="Delete">
                                             <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                                         </a>
@@ -529,31 +528,83 @@ $repairJobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
             </table>
         </div>
 
-        <!-- Pagination -->
-        <?php if ($totalPages > 1): ?>
-            <div class="p-3 border-t border-slate-100 flex items-center justify-between text-xs">
-                <span class="text-slate-400 font-medium">
-                    Showing <?= $offset + 1 ?> to <?= min($offset + $perPage, $totalRows) ?> of <?= $totalRows ?> entries
-                </span>
-                <div class="flex items-center gap-1">
-                    <?php if ($page > 1): ?>
-                        <a href="?page=<?= $page - 1 ?>&status=<?= urlencode($filterStatus) ?>&technician=<?= $filterTech ?>" 
-                           class="px-2.5 py-1 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 font-bold">Previous</a>
-                    <?php endif; ?>
-                    <?php for ($i = 1; $i <= $totalPages; $i++): ?>
-                        <a href="?page=<?= $i ?>&status=<?= urlencode($filterStatus) ?>&technician=<?= $filterTech ?>" 
-                           class="px-2.5 py-1 rounded-lg border font-bold <?= $i == $page ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-200 text-slate-600 hover:bg-slate-50' ?>">
-                            <?= $i ?>
-                        </a>
-                    <?php endfor; ?>
-                    <?php if ($page < $totalPages): ?>
-                        <a href="?page=<?= $page + 1 ?>&status=<?= urlencode($filterStatus) ?>&technician=<?= $filterTech ?>" 
-                           class="px-2.5 py-1 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 font-bold">Next</a>
-                    <?php endif; ?>
-                </div>
-            </div>
-        <?php endif; ?>
+        <div class="p-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+            <span id="repairs-list-info" class="text-slate-500 font-medium"></span>
+            <button type="button" id="repairs-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">
+                Load more
+            </button>
+        </div>
     </div>
 </main>
+
+<script src="includes/lazy_list.js?v=2"></script>
+<script>
+function escapeRepairValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function clearRepairListCaches() {
+    window.clearLazyListCache('repairs');
+    window.clearLazyListCache('technicians');
+    window.clearLazyListCache('repair_services');
+}
+
+function renderRepairRow(job, index) {
+    const labels = {
+        received: 'Received',
+        in_progress: 'In Progress',
+        ready_for_pickup: 'Ready',
+        delivered: 'Delivered',
+        cancelled: 'Cancelled',
+    };
+    const status = labels[job.status] || job.status;
+    const total = Number(job.total_amount || 0);
+    const due = Math.max(0, total - Number(job.paid_amount || 0));
+    const recordedDate = String(job.intake_date || job.created_at || '').slice(0, 10).split('-').reverse().join('-');
+    const technician = job.technician_name && job.technician_name !== 'Unassigned';
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70 transition-colors';
+    row.innerHTML = `
+        <td class="py-3.5 px-3 text-center font-bold text-slate-400">${index}</td>
+        <td class="py-3.5 px-3"><span class="font-bold text-red-600 block tracking-tight">${escapeRepairValue(job.job_number || job.job_no)}</span><span class="text-[10px] text-slate-400 block font-mono">Rec: ${escapeRepairValue(recordedDate)}</span></td>
+        <td class="py-3.5 px-3"><span class="font-bold text-slate-800 block">${escapeRepairValue(job.customer_name || '')}</span>${job.customer_phone ? `<span class="text-[10px] text-slate-400 flex items-center gap-1"><i data-lucide="phone" class="w-3 h-3 text-slate-400"></i>${escapeRepairValue(job.customer_phone)}</span>` : ''}</td>
+        <td class="py-3.5 px-3"><span class="font-bold text-slate-700 block">${escapeRepairValue(job.device_model || job.device_name || '')}</span><span class="text-[10px] text-slate-400 block">${job.brand ? `[${escapeRepairValue(job.brand)}]` : ''} ${job.serial_imei ? `(IMEI/SN: ${escapeRepairValue(job.serial_imei)})` : ''}</span></td>
+        <td class="py-3.5 px-3 max-w-[240px]"><p class="text-[11px] text-slate-600 line-clamp-2">${escapeRepairValue(job.reported_problem || '')}</p><div class="flex items-center gap-1.5 mt-1">${Number(job.parts_count || 0) > 0 ? `<span class="inline-block px-1.5 py-0.2 rounded-md bg-blue-50 text-blue-700 font-bold text-[9px] border border-blue-200">${Number(job.parts_count)} parts used</span>` : ''}${job.service_name ? `<span class="inline-block px-1.5 py-0.2 rounded-md bg-amber-50 text-amber-700 font-bold text-[9px] border border-amber-200">${escapeRepairValue(job.service_name)}</span>` : ''}</div></td>
+        <td class="py-3.5 px-3">${technician ? `<div class="flex items-center gap-1 text-slate-700 font-bold"><i data-lucide="user-check" class="w-3.5 h-3.5 text-blue-600 shrink-0"></i><span>${escapeRepairValue(job.technician_name)}</span></div>` : '<span class="inline-block px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 font-bold text-[10px] border border-slate-200">Unassigned</span>'}</td>
+        <td class="py-3.5 px-3 text-center"><form method="POST" action="repairs.php" data-repair-status-form><input type="hidden" name="update_job_status" value="1"><input type="hidden" name="job_id" value="${Number(job.id)}"><select name="new_status" onchange="clearRepairListCaches(); this.form.submit()" class="px-2 py-1 rounded-full text-[10px] font-black cursor-pointer outline-none border transition-all ${status === 'Ready' ? 'bg-emerald-600 text-white border-emerald-600' : ''} ${status === 'Received' ? 'bg-amber-400 text-slate-900 border-amber-400' : ''} ${status === 'In Progress' ? 'bg-blue-600 text-white border-blue-600' : ''} ${status === 'Delivered' ? 'bg-slate-700 text-white border-slate-700' : ''} ${status === 'Cancelled' ? 'bg-red-600 text-white border-red-600' : ''}"><option value="Received" ${status === 'Received' ? 'selected' : ''}>Received ▾</option><option value="In Progress" ${status === 'In Progress' ? 'selected' : ''}>In Progress ▾</option><option value="Ready" ${status === 'Ready' ? 'selected' : ''}>Ready ▾</option><option value="Delivered" ${status === 'Delivered' ? 'selected' : ''}>Delivered ▾</option><option value="Cancelled" ${status === 'Cancelled' ? 'selected' : ''}>Cancelled ▾</option></select></form></td>
+        <td class="py-3.5 px-3 text-center font-black text-red-600">$${total.toFixed(2)}</td>
+        <td class="py-3.5 px-3 text-center">${due <= 0 ? '<span class="inline-flex items-center gap-1 text-emerald-600 font-extrabold text-[11px]"><i data-lucide="check" class="w-3.5 h-3.5"></i><span>Paid</span></span>' : `<span class="inline-block px-2 py-0.5 rounded-lg bg-red-50 text-red-600 font-black text-[10px] border border-red-200">$${due.toFixed(2)} Due</span>`}</td>
+        <td class="py-3.5 px-3 text-right"><div class="flex items-center justify-end gap-1.5">
+            <a href="repair_ticket.php?id=${Number(job.id)}" target="_blank" class="w-7 h-7 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 flex items-center justify-center transition-colors" title="Print Job Ticket"><i data-lucide="printer" class="w-3.5 h-3.5"></i></a>
+            <a href="create_repair.php?edit_id=${Number(job.id)}" class="w-7 h-7 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 flex items-center justify-center transition-colors" title="Edit Repair"><i data-lucide="edit-3" class="w-3.5 h-3.5"></i></a>
+            <a href="repairs.php?delete_id=${Number(job.id)}" onclick="if (!confirm('Ma hubtaa inaad tirtirto ticket-kan dayactirka ah?')) return false; clearRepairListCaches();" class="w-7 h-7 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center transition-colors" title="Delete"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></a>
+        </div></td>`;
+    return row;
+}
+
+window.initLazyList({
+    endpoint: 'api/list_repairs.php',
+    cacheNamespace: 'repairs',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'repairs-tbody',
+    infoId: 'repairs-list-info',
+    buttonId: 'repairs-load-more',
+    initialCount: <?= count($repairJobs) ?>,
+    total: <?= $totalRows ?>,
+    hasMore: <?= $totalRows > count($repairJobs) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'status' => $filterStatus,
+        'technician' => (string) $filterTech,
+        'start_date' => $filterStart,
+        'end_date' => $filterEnd,
+        'search' => $searchTerm,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: (job) => renderRepairRow(job, document.getElementById('repairs-tbody').rows.length + 1),
+    onRows: () => window.lucide?.createIcons(),
+    onError: (error) => alert(`Could not load more repair jobs: ${error.message}`),
+});
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

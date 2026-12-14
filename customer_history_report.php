@@ -1,8 +1,21 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
+$isCsvExport = (($_GET['export'] ?? '') === 'csv');
+if ($isCsvExport) {
+    require_once __DIR__ . '/backend/bootstrap.php';
+    ErpSecurity::startSession();
+    if (!isset($_SESSION['user'])) {
+        header('Location: login.php');
+        exit;
+    }
+    ErpAuth::requireUser();
+    require_once __DIR__ . '/config/db.php';
+    $pdo = getDB();
+} else {
+    require_once __DIR__ . '/includes/header.php';
+}
 require_once __DIR__ . '/includes/customer_history_data.php';
 
-$data = loadCustomerHistoryData($pdo, $_GET);
+$data = loadCustomerHistoryData($pdo, $_GET, $isCsvExport);
 $isErp                = $data['isErp'];
 $customerId           = $data['customerId'];
 $searchQuery          = $data['searchQuery'];
@@ -16,6 +29,7 @@ $hasSelection         = $data['hasSelection'];
 $invoices             = $data['invoices'];
 $settlements          = $data['settlements'];
 $totalInvoices        = $data['totalInvoices'];
+$totalSettlements     = $data['totalSettlements'];
 $totalProductsQty     = $data['totalProductsQty'];
 $totalInvoiced        = $data['totalInvoiced'];
 $invoicePayments      = $data['invoicePayments'];
@@ -25,7 +39,7 @@ $netBalanceDue        = $data['netBalanceDue'];
 $selectedCustomerInfo = $data['selectedCustomerInfo'];
 
 // Export Excel CSV
-if (($_GET['export'] ?? '') === 'csv') {
+if ($isCsvExport) {
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="customer_history_' . date('Y-m-d') . '.csv"');
     $out = fopen('php://output', 'w');
@@ -258,12 +272,12 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
             <button type="button" id="tab-btn-invoices" onclick="switchHistoryTab('invoices')"
                     class="pb-3 border-b-2 border-[#c00000] text-[#c00000] font-black flex items-center gap-1.5 cursor-pointer">
                 <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
-                <span>Sales Invoices &amp; Products Taken (<?= count($invoices) ?>)</span>
+                <span>Sales Invoices &amp; Products Taken (<?= $totalInvoices ?>)</span>
             </button>
             <button type="button" id="tab-btn-settlements" onclick="switchHistoryTab('settlements')"
                     class="pb-3 border-b-2 border-transparent text-slate-500 hover:text-slate-700 font-bold flex items-center gap-1.5 cursor-pointer">
                 <i data-lucide="receipt" class="w-3.5 h-3.5"></i>
-                <span>Account Debt Settlements (<?= count($settlements) ?>)</span>
+                <span>Account Debt Settlements (<?= $totalSettlements ?>)</span>
             </button>
         </div>
 
@@ -282,57 +296,16 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
                     <i data-lucide="search" class="w-4 h-4 inline-block mr-1 text-slate-400"></i>
                     Please select a customer from the dropdown or search by name / phone to view history.
                 </div>
-            <?php elseif (empty($invoices)): ?>
+            <?php elseif ($totalInvoices === 0): ?>
                 <div class="bg-slate-50 border border-slate-200 rounded-xl p-6 text-center text-xs text-slate-400 italic">
                     No sales invoices matched the selected customer or filters.
                 </div>
             <?php else: ?>
-                <?php foreach ($invoices as $inv): ?>
-                    <div class="border border-slate-200 rounded-xl overflow-hidden">
-                        <div class="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                            <div class="flex flex-wrap items-center gap-3">
-                                <span class="font-black text-[#c00000] font-mono"><?= htmlspecialchars($inv['invoice_number']) ?></span>
-                                <span class="text-slate-500 font-mono"><?= htmlspecialchars($inv['sale_date']) ?></span>
-                                <span class="font-bold text-slate-700"><?= htmlspecialchars($inv['customer_name']) ?></span>
-                                <span class="px-2 py-0.5 rounded bg-slate-200/70 text-slate-600 text-[10px] font-bold"><?= htmlspecialchars($inv['branch_name']) ?></span>
-                            </div>
-                            <div class="flex flex-wrap items-center gap-3 font-mono text-[11px]">
-                                <span>Total: <strong class="text-slate-900">$<?= number_format(floatval($inv['net_total']), 2) ?></strong></span>
-                                <span>Paid: <strong class="text-emerald-600">$<?= number_format(floatval($inv['paid_amount']), 2) ?></strong></span>
-                                <span>Due: <strong class="<?= floatval($inv['balance_amount']) > 0.001 ? 'text-red-600' : 'text-slate-500' ?>">$<?= number_format(floatval($inv['balance_amount']), 2) ?></strong></span>
-                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold <?= floatval($inv['balance_amount']) <= 0.001 ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700' ?>">
-                                    <?= htmlspecialchars(ucfirst($inv['payment_status'])) ?>
-                                </span>
-                            </div>
-                        </div>
-                        <div class="overflow-x-auto">
-                            <table class="w-full text-xs border-collapse">
-                                <thead class="bg-white text-slate-500 font-black text-[10px] uppercase border-b border-slate-100">
-                                    <tr>
-                                        <th class="py-2 px-4 text-left">Product</th>
-                                        <th class="py-2 px-4 text-center">Unit</th>
-                                        <th class="py-2 px-4 text-right">Qty</th>
-                                        <th class="py-2 px-4 text-right">Returned</th>
-                                        <th class="py-2 px-4 text-right">Unit Price</th>
-                                        <th class="py-2 px-4 text-right">Line Total</th>
-                                    </tr>
-                                </thead>
-                                <tbody class="divide-y divide-slate-100">
-                                    <?php foreach ($inv['items'] as $it): ?>
-                                        <tr>
-                                            <td class="py-2 px-4 font-bold text-slate-800"><?= htmlspecialchars($it['product_name']) ?></td>
-                                            <td class="py-2 px-4 text-center text-slate-500"><?= htmlspecialchars($it['unit']) ?></td>
-                                            <td class="py-2 px-4 text-right font-bold"><?= number_format(floatval($it['qty']), 2) ?></td>
-                                            <td class="py-2 px-4 text-right text-red-500"><?= number_format(floatval($it['returned_qty']), 2) ?></td>
-                                            <td class="py-2 px-4 text-right font-mono">$<?= number_format(floatval($it['unit_price']), 2) ?></td>
-                                            <td class="py-2 px-4 text-right font-mono font-bold text-slate-900">$<?= number_format(floatval($it['line_total']), 2) ?></td>
-                                        </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                <?php endforeach; ?>
+                <div id="customer-history-invoices-list" class="space-y-4"></div>
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span id="customer-history-invoices-info" class="text-slate-500 font-medium"></span>
+                    <button type="button" id="customer-history-invoices-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more invoices</button>
+                </div>
             <?php endif; ?>
         </div>
 
@@ -353,27 +326,18 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
                             <th class="py-2.5 px-4 text-left">Notes</th>
                         </tr>
                     </thead>
-                    <tbody class="divide-y divide-slate-100">
-                        <?php if (empty($settlements)): ?>
+                    <tbody id="customer-history-settlements-tbody" class="divide-y divide-slate-100">
+                        <?php if ($totalSettlements === 0): ?>
                             <tr>
                                 <td colspan="8" class="py-6 text-center text-slate-400 italic">No account debt settlement payments found.</td>
                             </tr>
-                        <?php else: ?>
-                            <?php foreach ($settlements as $st): ?>
-                                <tr class="hover:bg-slate-50/70">
-                                    <td class="py-2.5 px-4 font-mono text-slate-500"><?= htmlspecialchars($st['payment_date']) ?></td>
-                                    <td class="py-2.5 px-4 font-mono font-bold text-slate-800"><?= htmlspecialchars($st['payment_no']) ?></td>
-                                    <td class="py-2.5 px-4 font-bold text-slate-700"><?= htmlspecialchars($st['customer_name']) ?></td>
-                                    <td class="py-2.5 px-4 text-slate-600"><?= htmlspecialchars($st['payment_method']) ?></td>
-                                    <td class="py-2.5 px-4 text-right font-mono font-bold text-emerald-600">$<?= number_format(floatval($st['amount']), 2) ?></td>
-                                    <td class="py-2.5 px-4 text-right font-mono text-slate-500">$<?= number_format(floatval($st['discount_amount']), 2) ?></td>
-                                    <td class="py-2.5 px-4 text-right font-mono font-bold text-slate-800">$<?= number_format(floatval($st['balance_after']), 2) ?></td>
-                                    <td class="py-2.5 px-4 text-slate-500"><?= htmlspecialchars($st['notes'] ?: '—') ?></td>
-                                </tr>
-                            <?php endforeach; ?>
                         <?php endif; ?>
                     </tbody>
                 </table>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span id="customer-history-settlements-info" class="text-slate-500 font-medium"></span>
+                <button type="button" id="customer-history-settlements-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more settlements</button>
             </div>
         </div>
     </div>
@@ -445,9 +409,13 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
     <div class="space-y-2.5 pt-1">
         <h3 class="text-xs font-black text-[#c00000]">Detailed Invoices &amp; Products Taken</h3>
 
-        <?php if (empty($invoices)): ?>
+        <?php if ($totalInvoices === 0): ?>
             <div class="border border-slate-300 rounded px-3 py-3 text-center text-slate-500 italic">
                 No sales invoices recorded for the selected criteria.
+            </div>
+        <?php elseif (empty($invoices)): ?>
+            <div class="border border-slate-300 rounded px-3 py-3 text-center text-slate-500 italic">
+                Use the Print or PDF action above to generate the complete statement.
             </div>
         <?php else: ?>
             <?php foreach ($invoices as $inv):
@@ -548,9 +516,13 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
                 </tr>
             </thead>
             <tbody>
-                <?php if (empty($settlements)): ?>
+                <?php if ($totalSettlements === 0): ?>
                     <tr>
                         <td colspan="7" class="py-3 px-2 text-center text-slate-500 italic">No account debt settlements recorded.</td>
+                    </tr>
+                <?php elseif (empty($settlements)): ?>
+                    <tr>
+                        <td colspan="7" class="py-3 px-2 text-center text-slate-500 italic">Use the Print or PDF action above to include the complete settlement history.</td>
                     </tr>
                 <?php else: ?>
                     <?php foreach ($settlements as $st): ?>
@@ -587,7 +559,117 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
 </div>
 </main>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+function escapeCustomerHistoryValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderCustomerHistoryInvoice(invoice) {
+    const balance = Number(invoice.balance_amount || 0);
+    const statusClass = balance <= 0.001 ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700';
+    const items = Array.isArray(invoice.items) ? invoice.items : [];
+    const itemRows = items.length
+        ? items.map((item) => `
+            <tr>
+                <td class="py-2 px-4 font-bold text-slate-800">${escapeCustomerHistoryValue(item.product_name)}</td>
+                <td class="py-2 px-4 text-center text-slate-500">${escapeCustomerHistoryValue(item.unit)}</td>
+                <td class="py-2 px-4 text-right font-bold">${Number(item.qty || 0).toFixed(2)}</td>
+                <td class="py-2 px-4 text-right text-red-500">${Number(item.returned_qty || 0).toFixed(2)}</td>
+                <td class="py-2 px-4 text-right font-mono">$${Number(item.unit_price || 0).toFixed(2)}</td>
+                <td class="py-2 px-4 text-right font-mono font-bold text-slate-900">$${Number(item.line_total || 0).toFixed(2)}</td>
+            </tr>`).join('')
+        : '<tr><td colspan="6" class="py-4 text-center text-slate-400 italic">No itemized lines recorded.</td></tr>';
+    const card = document.createElement('div');
+    card.className = 'border border-slate-200 rounded-xl overflow-hidden';
+    card.innerHTML = `
+        <div class="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex flex-wrap items-center gap-3">
+                <span class="font-black text-[#c00000] font-mono">${escapeCustomerHistoryValue(invoice.invoice_number)}</span>
+                <span class="text-slate-500 font-mono">${escapeCustomerHistoryValue(invoice.sale_date)}</span>
+                <span class="font-bold text-slate-700">${escapeCustomerHistoryValue(invoice.customer_name)}</span>
+                <span class="px-2 py-0.5 rounded bg-slate-200/70 text-slate-600 text-[10px] font-bold">${escapeCustomerHistoryValue(invoice.branch_name)}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+                <span>Total: <strong class="text-slate-900">$${Number(invoice.net_total || 0).toFixed(2)}</strong></span>
+                <span>Paid: <strong class="text-emerald-600">$${Number(invoice.paid_amount || 0).toFixed(2)}</strong></span>
+                <span>Due: <strong class="${balance > 0.001 ? 'text-red-600' : 'text-slate-500'}">$${balance.toFixed(2)}</strong></span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${statusClass}">${escapeCustomerHistoryValue(String(invoice.payment_status || '').charAt(0).toUpperCase() + String(invoice.payment_status || '').slice(1))}</span>
+            </div>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full text-xs border-collapse">
+                <thead class="bg-white text-slate-500 font-black text-[10px] uppercase border-b border-slate-100">
+                    <tr><th class="py-2 px-4 text-left">Product</th><th class="py-2 px-4 text-center">Unit</th><th class="py-2 px-4 text-right">Qty</th><th class="py-2 px-4 text-right">Returned</th><th class="py-2 px-4 text-right">Unit Price</th><th class="py-2 px-4 text-right">Line Total</th></tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">${itemRows}</tbody>
+            </table>
+        </div>`;
+    return card;
+}
+
+function renderCustomerHistorySettlement(settlement) {
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70';
+    row.innerHTML = `
+        <td class="py-2.5 px-4 font-mono text-slate-500">${escapeCustomerHistoryValue(settlement.payment_date)}</td>
+        <td class="py-2.5 px-4 font-mono font-bold text-slate-800">${escapeCustomerHistoryValue(settlement.payment_no)}</td>
+        <td class="py-2.5 px-4 font-bold text-slate-700">${escapeCustomerHistoryValue(settlement.customer_name)}</td>
+        <td class="py-2.5 px-4 text-slate-600">${escapeCustomerHistoryValue(settlement.payment_method)}</td>
+        <td class="py-2.5 px-4 text-right font-mono font-bold text-emerald-600">$${Number(settlement.amount || 0).toFixed(2)}</td>
+        <td class="py-2.5 px-4 text-right font-mono text-slate-500">$${Number(settlement.discount_amount || 0).toFixed(2)}</td>
+        <td class="py-2.5 px-4 text-right font-mono font-bold text-slate-800">$${Number(settlement.balance_after || 0).toFixed(2)}</td>
+        <td class="py-2.5 px-4 text-slate-500">${escapeCustomerHistoryValue(settlement.notes || '—')}</td>`;
+    return row;
+}
+
+<?php if ($hasSelection): ?>
+window.initLazyList({
+    endpoint: 'api/list_customer_history_invoices.php',
+    cacheNamespace: 'customer_history_invoices',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'customer-history-invoices-list',
+    infoId: 'customer-history-invoices-info',
+    buttonId: 'customer-history-invoices-load-more',
+    initialCount: 0,
+    total: <?= $totalInvoices ?>,
+    hasMore: <?= $totalInvoices > 0 ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'customer_id' => $customerId,
+        'q' => $searchQuery,
+        'dept' => $deptFilter,
+        'inv_status' => $invoiceStatus,
+        'start_date' => $startDate,
+        'end_date' => $endDate,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderCustomerHistoryInvoice,
+    onError: (error) => alert(`Could not load customer invoices: ${error.message}`),
+});
+
+window.initLazyList({
+    endpoint: 'api/list_customer_history_settlements.php',
+    cacheNamespace: 'customer_history_settlements',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'customer-history-settlements-tbody',
+    infoId: 'customer-history-settlements-info',
+    buttonId: 'customer-history-settlements-load-more',
+    initialCount: 0,
+    total: <?= $totalSettlements ?>,
+    hasMore: <?= $totalSettlements > 0 ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'customer_id' => $customerId,
+        'q' => $searchQuery,
+        'dept' => $deptFilter,
+        'start_date' => $startDate,
+        'end_date' => $endDate,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderCustomerHistorySettlement,
+    onError: (error) => alert(`Could not load customer settlements: ${error.message}`),
+});
+<?php endif; ?>
+
 function switchHistoryTab(tab) {
     const invBtn = document.getElementById('tab-btn-invoices');
     const setBtn = document.getElementById('tab-btn-settlements');

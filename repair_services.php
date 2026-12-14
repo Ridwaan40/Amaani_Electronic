@@ -55,8 +55,10 @@ $query = "
     (SELECT COUNT(*) FROM repair_jobs j WHERE j.repair_service_id = s.id) AS total_repairs
     FROM repair_services s
     ORDER BY s.id ASC
+    LIMIT 80
 ";
 $services = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
+$totalServices = (int) $pdo->query("SELECT COUNT(*) FROM repair_services")->fetchColumn();
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -111,7 +113,7 @@ $services = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                         <th class="py-3 px-4 text-right">Actions</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="repair-services-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($services)): ?>
                         <tr>
                             <td colspan="6" class="py-8 text-center text-slate-400 font-medium">
@@ -145,16 +147,14 @@ $services = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                                 </td>
                                 <td class="py-3.5 px-4 text-right">
                                     <div class="flex items-center justify-end gap-1.5">
-                                        <button type="button" 
-                                                onclick="openEditServiceModal(<?= htmlspecialchars(json_encode($s)) ?>)"
+                                        <button type="button" data-service-action="edit" data-service="<?= htmlspecialchars(json_encode($s, JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8') ?>"
                                                 class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] transition-colors">
                                             Edit
                                         </button>
-                                        <a href="repair_services.php?delete_id=<?= $s['id'] ?>" 
-                                           onclick="return confirm('Ma hubtaa inaad tirtirto adeeggan?');"
+                                        <button type="button" data-service-action="delete" data-id="<?= (int) $s['id'] ?>" data-name="<?= htmlspecialchars($s['name'], ENT_QUOTES, 'UTF-8') ?>"
                                            class="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 font-bold text-[10px] transition-colors">
                                             Delete
-                                        </a>
+                                        </button>
                                     </div>
                                 </td>
                             </tr>
@@ -162,6 +162,12 @@ $services = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                     <?php endif; ?>
                 </tbody>
             </table>
+        </div>
+        <div class="p-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+            <span id="repair-services-list-info" class="text-slate-500 font-medium"></span>
+            <button type="button" id="repair-services-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -209,7 +215,51 @@ $services = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
     </div>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+function escapeRepairServiceValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderRepairServiceRow(service, index) {
+    const laborCost = Number(service.labor_cost || service.default_labor_price || 0);
+    const data = Object.assign({}, service, { labor_cost: laborCost });
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70 transition-colors';
+    row.innerHTML = `
+        <td class="py-3.5 px-4 text-center font-bold text-slate-500">${index}</td>
+        <td class="py-3.5 px-4"><div class="flex items-center gap-2 font-bold text-red-600"><i data-lucide="wrench" class="w-3.5 h-3.5 text-amber-500 shrink-0"></i><span>${escapeRepairServiceValue(service.name)}</span></div></td>
+        <td class="py-3.5 px-4"><span class="inline-block px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-extrabold text-xs border border-emerald-200">$${laborCost.toFixed(2)}</span></td>
+        <td class="py-3.5 px-4 text-slate-500">${service.description ? escapeRepairServiceValue(service.description) : '<span class="text-slate-300 italic">No description provided</span>'}</td>
+        <td class="py-3.5 px-4 text-center"><span class="inline-block px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 font-bold text-[10px] border border-slate-200">${Number(service.total_repairs || 0)} Jobs</span></td>
+        <td class="py-3.5 px-4 text-right"><div class="flex items-center justify-end gap-1.5">
+            <button type="button" data-service-action="edit" data-service="${escapeRepairServiceValue(JSON.stringify(data))}" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] transition-colors">Edit</button>
+            <button type="button" data-service-action="delete" data-id="${Number(service.id)}" data-name="${escapeRepairServiceValue(service.name)}" class="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 font-bold text-[10px] transition-colors">Delete</button>
+        </div></td>`;
+    return row;
+}
+
+function clearRepairServiceListCache() {
+    window.clearLazyListCache('repair_services');
+}
+
+document.getElementById('repair-services-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-service-action]');
+    if (!button) return;
+    if (button.dataset.serviceAction === 'edit') {
+        openEditServiceModal(JSON.parse(button.dataset.service));
+        return;
+    }
+    if (confirm(`Ma hubtaa inaad tirtirto adeeggan (${button.dataset.name})?`)) {
+        clearRepairServiceListCache();
+        window.location.href = `repair_services.php?delete_id=${encodeURIComponent(button.dataset.id)}`;
+    }
+});
+
+document.querySelector('form[action="repair_services.php"]')?.addEventListener('submit', clearRepairServiceListCache);
+
 function openAddServiceModal() {
     document.getElementById('modal-service-title').textContent = 'Add New Repair Service';
     document.getElementById('form-service-id').value = '0';
@@ -231,6 +281,21 @@ function openEditServiceModal(service) {
 function closeServiceModal() {
     document.getElementById('service-modal').classList.add('hidden');
 }
+
+window.initLazyList({
+    endpoint: 'api/list_repair_services.php',
+    cacheNamespace: 'repair_services',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'repair-services-tbody',
+    infoId: 'repair-services-list-info',
+    buttonId: 'repair-services-load-more',
+    initialCount: <?= count($services) ?>,
+    total: <?= $totalServices ?>,
+    hasMore: <?= $totalServices > count($services) ? 'true' : 'false' ?>,
+    renderRow: (service) => renderRepairServiceRow(service, document.getElementById('repair-services-tbody').rows.length + 1),
+    onRows: () => window.lucide?.createIcons(),
+    onError: (error) => alert(`Could not load more repair services: ${error.message}`),
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

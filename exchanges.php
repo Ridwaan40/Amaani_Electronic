@@ -488,7 +488,7 @@ $canCreateExchange = !$allBranches
 })();
 </script>
 
-<script src="includes/lazy_list.js"></script>
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 (() => {
     const csrfToken = <?= json_encode($csrfToken, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
@@ -571,6 +571,8 @@ $canCreateExchange = !$allBranches
     document.addEventListener('submit', (event) => {
         if (event.target.matches('[data-exchange-mutation]')) {
             window.clearLazyListCache('exchanges');
+            window.clearLazyListCache('inventory');
+            window.clearLazyListCache('low_inventory');
         }
     });
 })();

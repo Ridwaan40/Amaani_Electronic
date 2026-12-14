@@ -27,8 +27,7 @@ $typeQ = $getString('type', 'All');
 $methodQ = $getString('method', 'All');
 $startDate = $getString('start_date');
 $endDate = $getString('end_date');
-$requestedLimit = isset($_GET['limit']) && is_scalar($_GET['limit']) ? (int) $_GET['limit'] : 10;
-$limit = in_array($requestedLimit, [10, 25, 50], true) ? $requestedLimit : 10;
+$quickSearch = $getString('q');
 
 $purchaseTypeExpression = "CASE "
     . "WHEN p.paid_amount > 0 AND p.balance_amount > 0 THEN 'Cash & Credit' "
@@ -72,6 +71,37 @@ if ($endDate !== '') {
     $where .= ' AND p.purchase_date <= ?';
     $queryParams[] = $endDate;
 }
+if ($quickSearch !== '') {
+    $searchTerm = '%' . $quickSearch . '%';
+    $where .= " AND (COALESCE(p.purchase_no, CONCAT('#', p.id)) LIKE ? "
+        . "OR COALESCE(s.name, 'INVENTORY STORE') LIKE ? OR COALESCE(s.phone, 'N/A') LIKE ? "
+        . 'OR ' . $purchaseTypeExpression . ' LIKE ? '
+        . 'OR CAST(p.subtotal AS CHAR) LIKE ? OR CAST(p.discount_amount AS CHAR) LIKE ? '
+        . 'OR CAST(p.net_total AS CHAR) LIKE ? OR CAST(p.additional_cost AS CHAR) LIKE ? '
+        . 'OR CAST(p.paid_amount AS CHAR) LIKE ? OR CAST(p.balance_amount AS CHAR) LIKE ? '
+        . 'OR COALESCE(return_summary.returned_qty, 0) LIKE ? '
+        . 'OR COALESCE(return_summary.return_value, 0) LIKE ? '
+        . "OR COALESCE(payment_summary.payment_method, '—') LIKE ? "
+        . 'OR p.purchase_date LIKE ? OR creator.full_name LIKE ?)';
+    array_push(
+        $queryParams,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm,
+        $searchTerm
+    );
+}
 
 $paymentMethodLabelSql = "CASE method_summary.code "
     . "WHEN 'zaad' THEN 'ZAAD' WHEN 'edahab' THEN 'e-Dahab' "
@@ -106,20 +136,31 @@ $selectSql = 'SELECT p.*, '
     . "COALESCE(payment_summary.payment_method, '—') AS payment_method, "
     . "COALESCE(creator.full_name, 'N/A') AS created_user "
     . $fromSql . ' ' . $paymentSummarySql . ' ' . $returnSummarySql . ' ' . $where;
-$purchasesStatement = $pdo->prepare($selectSql . ' ORDER BY p.id DESC LIMIT ' . $limit);
+$purchasesStatement = $pdo->prepare($selectSql . ' ORDER BY p.id DESC LIMIT 80');
 $purchasesStatement->execute($queryParams);
 $purchases = $purchasesStatement->fetchAll(PDO::FETCH_ASSOC);
 
-$countStatement = $pdo->prepare('SELECT COUNT(*) ' . $fromSql . ' ' . $where);
+$countStatement = $pdo->prepare(
+    'SELECT COUNT(*) ' . $fromSql . ' ' . $paymentSummarySql . ' ' . $returnSummarySql . ' ' . $where
+);
 $countStatement->execute($queryParams);
 $totalRecords = (int) $countStatement->fetchColumn();
 
-// Load purchase items grouped by purchase for receipt printing.
+// Load receipt details only for the initially visible purchase chunk.
 $allPurchaseItems = [];
-$piRows = $pdo->query(
+$purchaseIds = array_map(static fn(array $purchase): int => (int) $purchase['id'], $purchases);
+if ($purchaseIds !== []) {
+    $placeholders = implode(',', array_fill(0, count($purchaseIds), '?'));
+    $itemsStatement = $pdo->prepare(
     'SELECT pi.purchase_id, p.name AS product_name, pi.qty, pi.unit_cost, pi.line_total '
-    . 'FROM purchase_items pi LEFT JOIN products p ON p.id = pi.product_id ORDER BY pi.id ASC'
-)->fetchAll(PDO::FETCH_ASSOC);
+        . 'FROM purchase_items pi LEFT JOIN products p ON p.id = pi.product_id '
+        . "WHERE pi.purchase_id IN ({$placeholders}) ORDER BY pi.id ASC"
+    );
+    $itemsStatement->execute($purchaseIds);
+    $piRows = $itemsStatement->fetchAll(PDO::FETCH_ASSOC);
+} else {
+    $piRows = [];
+}
 foreach ($piRows as $pi) {
     $allPurchaseItems[$pi['purchase_id']][] = [
         'name'  => ($pi['product_name'] ?? '') ?: 'N/A',
@@ -223,23 +264,16 @@ foreach ($piRows as $pi) {
     <!-- Purchases Table (Image 5) -->
     <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
         <div class="p-3 border-b border-slate-100 flex items-center justify-between text-xs">
-            <div class="flex items-center gap-2">
-                <span class="text-slate-600 font-bold">Show per page : Show</span>
-                <select onchange="location.href='purchases_list.php?limit=' + this.value" class="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 font-bold text-slate-700 outline-none">
-                    <option value="10" <?= $limit == 10 ? 'selected' : '' ?>>10</option>
-                    <option value="25" <?= $limit == 25 ? 'selected' : '' ?>>25</option>
-                    <option value="50" <?= $limit == 50 ? 'selected' : '' ?>>50</option>
-                </select>
-                <span class="text-slate-600">entries</span>
-            </div>
+            <span class="text-slate-600 font-medium">Records load in chunks of 80</span>
             <div class="flex items-center gap-1.5">
                 <span class="text-slate-500 font-bold text-xs">Search:</span>
-                <input type="text" id="table-filter-input" onkeyup="filterTable(this.value)" class="px-3 py-1 rounded-xl border border-slate-200 text-xs outline-none">
+                <input type="text" id="table-filter-input" value="<?= htmlspecialchars($quickSearch, ENT_QUOTES, 'UTF-8') ?>"
+                    oninput="filterTable(this.value)" class="px-3 py-1 rounded-xl border border-slate-200 text-xs outline-none">
             </div>
         </div>
 
         <div class="overflow-x-auto">
-            <table class="w-full text-left text-xs whitespace-nowrap">
+            <table id="purchases-table" class="w-full text-left text-xs whitespace-nowrap">
                 <thead class="bg-red-600 text-white font-black text-[11px] tracking-tight">
                     <tr>
                         <th class="py-3 px-3"># ⇅</th>
@@ -347,12 +381,11 @@ foreach ($piRows as $pi) {
 
         <!-- Pagination Bar (Image 5) -->
         <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600 font-medium">
-            <span>Showing 1 to <?= count($purchases) ?> of <?= $totalRecords ?> entries</span>
-            <div class="flex items-center gap-1">
-                <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-bold text-slate-500 disabled:opacity-50" disabled>Previous</button>
-                <span class="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-bold">1</span>
-                <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-bold text-slate-500 disabled:opacity-50" disabled>Next</button>
-            </div>
+            <span id="purchases-list-info" aria-live="polite"></span>
+            <button id="purchases-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -508,7 +541,11 @@ foreach ($piRows as $pi) {
 }
 </style>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+let purchasesLoader = null;
+let purchasesSearchTimer = null;
+
 function confirmDeletePurchase(id) {
     if (confirm('Are you sure you want to delete this purchase transaction?')) {
         document.getElementById('delete-p-id').value = id;
@@ -517,13 +554,112 @@ function confirmDeletePurchase(id) {
 }
 
 function filterTable(val) {
-    const q = val.toLowerCase();
-    const rows = document.querySelectorAll('#purchases-tbody tr');
-    rows.forEach(r => {
-        const text = r.textContent.toLowerCase();
-        r.style.display = text.includes(q) ? '' : 'none';
-    });
+    clearTimeout(purchasesSearchTimer);
+    purchasesSearchTimer = setTimeout(() => {
+        if (!purchasesLoader) return;
+        purchasesLoader.reset({ ...purchaseListParams, q: val.trim() });
+    }, 250);
 }
+
+function purchaseListEscape(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function purchaseMoney(value) {
+    return Number(value || 0).toFixed(2);
+}
+
+function renderPurchaseRow(purchase) {
+    const row = document.createElement('tr');
+    const receipt = {
+        id: Number(purchase.id),
+        purchase_no: purchase.purchase_no,
+        supplier_name: purchase.supplier_name,
+        phone: purchase.phone,
+        purchase_date: purchase.purchase_date,
+        subtotal: Number(purchase.subtotal || 0),
+        discount: Number(purchase.discount || 0),
+        net_price: Number(purchase.net_price || 0),
+        paid_amount: Number(purchase.paid_amount || 0),
+        balance: Number(purchase.balance || 0),
+        items: Array.isArray(purchase.items) ? purchase.items : [],
+    };
+    const returned = Number(purchase.returned_qty || 0) > 0
+        ? `<span class="font-bold text-amber-700">${Number(purchase.returned_qty).toFixed(3)} qty</span>
+           <span class="block text-slate-600">$${purchaseMoney(purchase.return_value)}</span>`
+        : '<span class="text-slate-400">—</span>';
+    row.className = 'hover:bg-slate-50 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-3 font-mono font-black text-slate-900">${purchaseListEscape(purchase.purchase_no)}</td>
+        <td class="py-3 px-3 font-black text-slate-900 uppercase">${purchaseListEscape(purchase.supplier_name)}</td>
+        <td class="py-3 px-3 font-mono text-slate-600 font-medium">${purchaseListEscape(purchase.phone)}</td>
+        <td class="py-3 px-3"><span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-red-50 text-red-700 border border-red-200">${purchaseListEscape(purchase.type)}</span></td>
+        <td class="py-3 px-3 text-right font-black text-slate-900 font-mono">$${purchaseMoney(purchase.subtotal)}</td>
+        <td class="py-3 px-3 text-right text-slate-400 font-mono">$${purchaseMoney(purchase.discount)}</td>
+        <td class="py-3 px-3 text-right font-black text-slate-900 font-mono">$${purchaseMoney(purchase.net_price)}</td>
+        <td class="py-3 px-3 text-right text-slate-400 font-mono">$${purchaseMoney(purchase.additionals)}</td>
+        <td class="py-3 px-3 text-right font-black text-red-600 font-mono">$${purchaseMoney(purchase.paid_amount)}</td>
+        <td class="py-3 px-3 text-right font-black text-red-600 font-mono">$${purchaseMoney(purchase.balance)}</td>
+        <td class="py-3 px-3 text-right font-mono">${returned}</td>
+        <td class="py-3 px-3 text-center text-slate-600 font-mono text-[11px]">${purchaseListEscape(purchase.purchase_date)}</td>
+        <td class="py-3 px-3 text-center font-bold text-slate-700">${purchaseListEscape(purchase.payment_method)}</td>
+        <td class="py-3 px-3 text-center text-slate-600 font-medium">${purchaseListEscape(purchase.created_user)}</td>
+        <td class="py-3 px-3 text-center">
+            <div class="inline-flex items-center gap-1.5">
+                <a href="create_purchase.php?edit_id=${Number(purchase.id)}" class="px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold">Edit</a>
+                <a href="create_purchase_return.php?purchase_id=${Number(purchase.id)}" class="px-2 py-1 rounded-md bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold">Return</a>
+                <button type="button" data-purchase-receipt="${purchaseListEscape(JSON.stringify(receipt))}"
+                    class="px-2 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold">Print</button>
+                <button type="button" data-delete-purchase="${Number(purchase.id)}"
+                    class="px-2 py-1 rounded-md border border-slate-300 hover:bg-red-50 hover:text-red-600 text-slate-600 text-[11px] font-bold">Delete</button>
+            </div>
+        </td>`;
+    return row;
+}
+
+const purchaseListParams = <?= json_encode([
+    'supplier' => $supplierQ,
+    'phone' => $phoneQ,
+    'type' => $typeQ,
+    'method' => $methodQ,
+    'start_date' => $startDate,
+    'end_date' => $endDate,
+    'q' => $quickSearch,
+], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+
+document.getElementById('purchases-tbody')?.addEventListener('click', (event) => {
+    const receiptButton = event.target.closest('[data-purchase-receipt]');
+    if (receiptButton) {
+        openPurchaseReceipt(JSON.parse(receiptButton.dataset.purchaseReceipt));
+        return;
+    }
+    const deleteButton = event.target.closest('[data-delete-purchase]');
+    if (deleteButton) {
+        confirmDeletePurchase(Number(deleteButton.dataset.deletePurchase));
+    }
+});
+
+document.getElementById('delete-purchase-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('purchases');
+    window.clearLazyListCache('purchase_items');
+});
+
+purchasesLoader = window.initLazyList({
+    endpoint: 'api/list_purchases.php',
+    cacheNamespace: 'purchases',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'purchases-tbody',
+    infoId: 'purchases-list-info',
+    buttonId: 'purchases-load-more',
+    initialCount: <?= count($purchases) ?>,
+    total: <?= $totalRecords ?>,
+    hasMore: <?= $totalRecords > count($purchases) ? 'true' : 'false' ?>,
+    params: purchaseListParams,
+    renderRow: renderPurchaseRow,
+    onError: (error) => alert(`Could not load more purchases: ${error.message}`),
+});
 
 function openPurchaseReceipt(p) {
     document.getElementById('pr-invoice-num').textContent = p.purchase_no || ('#' + p.id);

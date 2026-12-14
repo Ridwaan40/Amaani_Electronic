@@ -254,7 +254,7 @@ require_once __DIR__ . '/includes/sidebar.php';
             No un-serialized stock is currently available in this warehouse.
         </div>
         <?php else: ?>
-        <form method="POST" class="mt-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <form method="POST" id="writeoff-form" class="mt-5 grid grid-cols-1 md:grid-cols-2 gap-4">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ErpSecurity::csrfToken()) ?>">
             <input type="hidden" name="request_uuid" value="<?= htmlspecialchars($requestUuid) ?>">
             <input type="hidden" name="branch_id" value="<?= $selectedBranchId ?>">
@@ -329,5 +329,14 @@ require_once __DIR__ . '/includes/sidebar.php';
     </div>
     <?php endif; ?>
 </main>
+
+<script src="includes/lazy_list.js?v=2"></script>
+<script>
+document.getElementById('writeoff-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('inventory');
+    window.clearLazyListCache('low_inventory');
+    window.clearLazyListCache('bad_inventory');
+});
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

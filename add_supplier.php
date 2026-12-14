@@ -80,7 +80,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
     <!-- Add Supplier Form Card (Image 2) -->
     <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6 space-y-5">
-        <form method="POST" class="space-y-5 text-xs">
+        <form method="POST" id="add-supplier-form" class="space-y-5 text-xs">
             <input type="hidden" name="action" value="save_supplier">
 
             <!-- Row 1: Supplier Name & Phone Number -->
@@ -129,5 +129,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         </form>
     </div>
 </main>
+
+<script src="includes/lazy_list.js?v=2"></script>
+<script>
+document.getElementById('add-supplier-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('suppliers');
+});
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

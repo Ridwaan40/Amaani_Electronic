@@ -683,7 +683,7 @@ foreach ($items as $it) {
 }
 </style>
 
-<script src="includes/lazy_list.js"></script>
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 // Master Invoice Registry from PHP
 const invoiceRegistry = <?= json_encode($invoiceRegistry, JSON_UNESCAPED_UNICODE) ?>;

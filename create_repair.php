@@ -845,7 +845,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
     </form>
 </main>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+document.getElementById('repair-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('customers');
+    window.clearLazyListCache('repairs');
+    window.clearLazyListCache('technicians');
+    window.clearLazyListCache('repair_services');
+});
+
 let partsList = <?= json_encode(array_map(function($p) {
     return [
         'id' => $p['product_id'] ?: '',

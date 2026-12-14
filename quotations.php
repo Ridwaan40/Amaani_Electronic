@@ -496,7 +496,7 @@ require_once __DIR__ . '/includes/sidebar.php';
     </div>
 </div>
 
-<script src="includes/lazy_list.js"></script>
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 (() => {
     const quotationCsrfToken = <?= json_encode($csrfToken, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;

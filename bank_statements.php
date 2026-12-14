@@ -275,6 +275,9 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
     exit;
 }
 
+$visibleTransactionTotal = count($transactions);
+$statementRows = array_slice($transactions, 0, 80);
+
 $canExport = ErpAuth::hasPermission($db, $userId, $permissionBranchId, 'banking.export');
 $currentBalance = $selectedAccount === null ? 0.0 : (float) $selectedAccount['current_balance'];
 $ledgerBalanceStatement = null;
@@ -415,11 +418,11 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <th class="py-3 px-4 text-right">Running balance</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
-                    <?php if (!$transactions): ?>
+                <tbody id="bank-statement-tbody" class="divide-y divide-slate-100">
+                    <?php if (!$statementRows): ?>
                     <tr><td colspan="8" class="py-10 px-4 text-center text-slate-400 font-bold">No bank-account transactions match this statement period.</td></tr>
                     <?php endif; ?>
-                    <?php foreach ($transactions as $transaction): ?>
+                    <?php foreach ($statementRows as $transaction): ?>
                     <tr class="hover:bg-slate-50/70">
                         <td class="py-3 px-4 text-slate-600"><?= bankStatementEscape($transaction['entry_date']) ?></td>
                         <td class="py-3 px-4 font-bold text-slate-800"><?= bankStatementEscape($transaction['entry_no']) ?></td>
@@ -439,6 +442,10 @@ require_once __DIR__ . '/includes/sidebar.php';
                 </tbody>
             </table>
         </div>
+        <div class="p-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+            <span id="bank-statement-list-info" class="text-slate-500 font-medium"></span>
+            <button type="button" id="bank-statement-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more</button>
+        </div>
         <?php if ($transactionCount === $rowLimit): ?>
         <p class="px-4 py-3 border-t border-slate-100 text-[11px] text-amber-700">The report reached its 10,000-row limit. Narrow the date range or search to view/export the full period.</p>
         <?php endif; ?>
@@ -450,7 +457,55 @@ require_once __DIR__ . '/includes/sidebar.php';
     <?php endif; ?>
 </main>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+function escapeBankStatementValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderBankStatementRow(transaction) {
+    const debit = Number(transaction.debit || 0);
+    const credit = Number(transaction.credit || 0);
+    const memo = transaction.memo || transaction.description || '';
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70';
+    row.innerHTML = `
+        <td class="py-3 px-4 text-slate-600">${escapeBankStatementValue(transaction.entry_date)}</td>
+        <td class="py-3 px-4 font-bold text-slate-800">${escapeBankStatementValue(transaction.entry_no)}</td>
+        <td class="py-3 px-4 text-slate-600">${escapeBankStatementValue(transaction.journal_status)}</td>
+        <td class="py-3 px-4 text-slate-600">${escapeBankStatementValue(String(transaction.source_type || '').replace(/_/g, ' '))}</td>
+        <td class="py-3 px-4"><span class="font-medium text-slate-700">${escapeBankStatementValue(memo)}</span>${transaction.memo && transaction.memo !== transaction.description ? `<span class="block mt-1 text-[10px] text-slate-400">${escapeBankStatementValue(transaction.description)}</span>` : ''}</td>
+        <td class="py-3 px-4 text-right text-red-700">${debit > 0 ? `$${debit.toFixed(2)}` : '—'}</td>
+        <td class="py-3 px-4 text-right text-emerald-700">${credit > 0 ? `$${credit.toFixed(2)}` : '—'}</td>
+        <td class="py-3 px-4 text-right font-black text-slate-900">$${Number(transaction.running_balance || 0).toFixed(2)}</td>`;
+    return row;
+}
+
+<?php if ($selectedAccount !== null): ?>
+window.initLazyList({
+    endpoint: 'api/list_bank_statement.php',
+    cacheNamespace: 'bank_statements',
+    userId: <?= (int) $userId ?>,
+    tbodyId: 'bank-statement-tbody',
+    infoId: 'bank-statement-list-info',
+    buttonId: 'bank-statement-load-more',
+    initialCount: <?= count($statementRows) ?>,
+    total: <?= $visibleTransactionTotal ?>,
+    hasMore: <?= $visibleTransactionTotal > count($statementRows) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'branch' => $currentBranch,
+        'account_id' => $filters['account_id'],
+        'date_from' => $filters['date_from'],
+        'date_to' => $filters['date_to'],
+        'search' => $filters['search'],
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderBankStatementRow,
+    onError: (error) => alert(`Could not load more bank statement rows: ${error.message}`),
+});
+<?php endif; ?>
+
 function changeBankStatementBranch(branchSelect) {
     const accountSelect = branchSelect.form.querySelector('[name="account_id"]');
     if (accountSelect) accountSelect.value = '';

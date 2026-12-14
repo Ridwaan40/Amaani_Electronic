@@ -356,19 +356,25 @@ $summaryStatement->execute($filterParams);
 $summary = $summaryStatement->get_result()->fetch_assoc();
 $summaryStatement->close();
 
-$expenseSql = 'SELECT e.id, e.expense_no, e.branch_id, e.expense_category_id, e.expense_date, e.amount, '
-    . 'e.payment_method_id, e.financial_account_id, e.payee, e.description, e.status, '
-    . 'e.journal_entry_id, ec.name AS category_name, ec.classification, '
-    . 'fa.name AS account_name, pm.name AS payment_method_name, b.name AS branch_name, '
-    . 'je.entry_no AS journal_no, reversal.entry_no AS reversal_journal_no '
-    . 'FROM expenses e JOIN expense_categories ec ON ec.id = e.expense_category_id '
+$expenseFromSql = 'FROM expenses e JOIN expense_categories ec ON ec.id = e.expense_category_id '
     . 'JOIN financial_accounts fa ON fa.id = e.financial_account_id '
     . 'JOIN payment_methods pm ON pm.id = e.payment_method_id '
     . 'JOIN branches b ON b.id = e.branch_id '
     . 'LEFT JOIN journal_entries je ON je.id = e.journal_entry_id '
     . "LEFT JOIN journal_entries reversal ON reversal.reversal_of_id = e.journal_entry_id "
-    . "AND reversal.source_type = 'expense_reversal'" . $filterSql
-    . ' ORDER BY e.expense_date DESC, e.id DESC LIMIT 250';
+    . "AND reversal.source_type = 'expense_reversal'";
+$expenseListCountStatement = $db->prepare("SELECT COUNT(*) {$expenseFromSql}{$filterSql}");
+$expenseListCountStatement->execute($filterParams);
+$expenseListTotal = (int) $expenseListCountStatement->get_result()->fetch_row()[0];
+$expenseListCountStatement->close();
+
+$expenseSql = 'SELECT e.id, e.expense_no, e.branch_id, e.expense_category_id, e.expense_date, e.amount, '
+    . 'e.payment_method_id, e.financial_account_id, e.payee, e.description, e.status, '
+    . 'e.journal_entry_id, ec.name AS category_name, ec.classification, '
+    . 'fa.name AS account_name, pm.name AS payment_method_name, b.name AS branch_name, '
+    . 'je.entry_no AS journal_no, reversal.entry_no AS reversal_journal_no '
+    . $expenseFromSql . $filterSql
+    . ' ORDER BY e.expense_date DESC, e.id DESC LIMIT 80';
 $expenseStatement = $db->prepare($expenseSql);
 $expenseStatement->execute($filterParams);
 $expenses = $expenseStatement->get_result()->fetch_all(MYSQLI_ASSOC);
@@ -604,7 +610,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <th class="py-3 px-4 text-center">Actions</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="expenses-tbody" class="divide-y divide-slate-100">
                     <?php if (!$expenses): ?>
                     <tr>
                         <td colspan="<?= $allBranches ? 9 : 8 ?>" class="py-10 px-4 text-center text-slate-400 font-bold">
@@ -676,13 +682,86 @@ require_once __DIR__ . '/includes/sidebar.php';
                 </tbody>
             </table>
         </div>
-        <?php if (count($expenses) === 250): ?>
-        <p class="px-4 py-3 border-t border-slate-100 text-[11px] text-slate-500">Showing the latest 250 matching expenses. Narrow the date range or search to find older records.</p>
-        <?php endif; ?>
+        <div class="p-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+            <span id="expenses-list-info" class="text-slate-500 font-medium"></span>
+            <button type="button" id="expenses-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more</button>
+        </div>
     </div>
 </main>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+const expenseReturnUrl = <?= json_encode($returnUrl, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+const expenseCsrfToken = <?= json_encode($csrfToken, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+
+function escapeExpenseValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderExpenseRow(expense) {
+    const statusStyles = {
+        posted: 'bg-emerald-50 text-emerald-700',
+        pending_approval: 'bg-amber-50 text-amber-700',
+        rejected: 'bg-red-50 text-red-700',
+    };
+    const status = String(expense.status || '');
+    const statusClass = statusStyles[status] || 'bg-slate-100 text-slate-600';
+    const statusLabel = status.replace(/_/g, ' ');
+    const branchCell = <?= $allBranches ? 'true' : 'false' ?>
+        ? `<td class="py-3 px-4 text-slate-600">${escapeExpenseValue(expense.branch_name)}</td>`
+        : '';
+    let actions = '';
+    if (status === 'posted' && expense.can_edit) {
+        actions += `<a href="${escapeExpenseValue(expenseReturnUrl)}&edit=${Number(expense.id)}" class="text-blue-700 hover:underline font-bold">Edit</a>`;
+    }
+    if (expense.can_delete && status === 'posted') {
+        actions += `<form method="POST" action="${escapeExpenseValue(expenseReturnUrl)}" class="flex flex-col items-center gap-1" onsubmit="return confirm('Void this expense and reverse its journal entry?');"><input type="hidden" name="csrf_token" value="${escapeExpenseValue(expenseCsrfToken)}"><input type="hidden" name="action" value="delete"><input type="hidden" name="expense_id" value="${Number(expense.id)}"><input type="text" name="void_reason" required maxlength="255" placeholder="Reason for voiding" class="w-36 px-2 py-1 rounded-lg border border-slate-200 text-[10px]"><button type="submit" class="text-red-700 hover:underline font-bold">Void</button></form>`;
+    } else if (expense.can_delete && ['pending_approval', 'rejected'].includes(status)) {
+        actions += `<form method="POST" action="${escapeExpenseValue(expenseReturnUrl)}" onsubmit="return confirm('Delete this unposted expense?');"><input type="hidden" name="csrf_token" value="${escapeExpenseValue(expenseCsrfToken)}"><input type="hidden" name="action" value="delete"><input type="hidden" name="expense_id" value="${Number(expense.id)}"><button type="submit" class="text-red-700 hover:underline font-bold">Delete</button></form>`;
+    }
+    if (!actions) actions = '<span class="text-slate-400">—</span>';
+
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70';
+    row.innerHTML = `
+        <td class="py-3 px-4"><span class="font-black text-slate-800">${escapeExpenseValue(expense.expense_no)}</span></td>
+        <td class="py-3 px-4 text-slate-600">${escapeExpenseValue(expense.expense_date)}</td>
+        ${branchCell}
+        <td class="py-3 px-4"><span class="font-bold text-slate-800">${escapeExpenseValue(expense.category_name)}</span><span class="block mt-1 text-[10px] text-slate-500">${escapeExpenseValue(expense.payee || expense.description)}</span></td>
+        <td class="py-3 px-4"><span class="font-bold text-slate-700">${escapeExpenseValue(expense.account_name)}</span><span class="block mt-1 text-[10px] text-slate-500">${escapeExpenseValue(expense.payment_method_name)}</span></td>
+        <td class="py-3 px-4 text-right font-black text-slate-900">$${Number(expense.amount || 0).toFixed(2)}</td>
+        <td class="py-3 px-4"><span class="px-2 py-1 rounded-full text-[10px] font-black ${statusClass}">${escapeExpenseValue(statusLabel)}</span></td>
+        <td class="py-3 px-4 text-slate-600">${escapeExpenseValue(expense.journal_no || '-')}${expense.reversal_journal_no ? `<span class="block mt-1 text-[10px] text-amber-700">Reversal ${escapeExpenseValue(expense.reversal_journal_no)}</span>` : ''}</td>
+        <td class="py-3 px-4"><div class="flex flex-col items-center gap-1">${actions}</div></td>`;
+    return row;
+}
+
+window.initLazyList({
+    endpoint: 'api/list_expenses.php',
+    cacheNamespace: 'expenses',
+    userId: <?= (int) $userId ?>,
+    tbodyId: 'expenses-tbody',
+    infoId: 'expenses-list-info',
+    buttonId: 'expenses-load-more',
+    initialCount: <?= count($expenses) ?>,
+    total: <?= $expenseListTotal ?>,
+    hasMore: <?= $expenseListTotal > count($expenses) ? 'true' : 'false' ?>,
+    params: <?= json_encode(array_merge(['branch' => $currentBranch], $filterValues), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderExpenseRow,
+    onRows: () => window.lucide?.createIcons(),
+    onError: (error) => alert(`Could not load more expenses: ${error.message}`),
+});
+
+document.querySelectorAll('form[method="POST"]').forEach((form) => {
+    form.addEventListener('submit', () => {
+        window.clearLazyListCache('expenses');
+        window.clearLazyListCache('financial_accounts');
+        window.clearLazyListCache('bank_statements');
+    });
+});
+
 function filterExpenseAccounts() {
     const branchSelect = document.querySelector('[name="expense_branch_id"]');
     const accountSelect = document.querySelector('[name="financial_account_id"]');

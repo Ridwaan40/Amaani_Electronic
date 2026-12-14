@@ -35,10 +35,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 $nameQ = trim($_GET['supplier_name'] ?? '');
 $phoneQ = trim($_GET['phone'] ?? '');
 $addressQ = trim($_GET['address'] ?? '');
-$limit = intval($_GET['limit'] ?? 10);
-if ($limit <= 0) $limit = 10;
-$page = max(1, intval($_GET['p'] ?? 1));
-$offset = ($page - 1) * $limit;
+$limit = 80;
+$offset = 0;
 
 $where = "WHERE s.deleted_at IS NULL";
 if ($nameQ) {
@@ -51,13 +49,12 @@ if ($addressQ) {
     $where .= " AND s.address LIKE " . $pdo->quote("%$addressQ%");
 }
 
-$totalRecords = $pdo->query("SELECT COUNT(*) FROM suppliers s $where")->fetchColumn();
+$totalRecords = (int) $pdo->query("SELECT COUNT(*) FROM suppliers s $where")->fetchColumn();
 $sql = "SELECT s.*, s.current_balance AS balance, "
     . "COALESCE(u.full_name, 'N/A') AS created_user, DATE(s.created_at) AS joined_at "
     . "FROM suppliers s LEFT JOIN users u ON u.id = s.created_by $where "
     . "ORDER BY s.id ASC LIMIT $limit OFFSET $offset";
 $suppliers = $pdo->query($sql)->fetchAll();
-$totalPages = ceil($totalRecords / $limit);
 ?>
 
 <main class="space-y-4 animate-fade-in">
@@ -130,15 +127,7 @@ $totalPages = ceil($totalRecords / $limit);
     <!-- Suppliers Table (Image 3) -->
     <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
         <div class="p-3 border-b border-slate-100 flex items-center justify-between text-xs">
-            <div class="flex items-center gap-2">
-                <span class="text-slate-600 font-bold">Show per page : Show</span>
-                <select onchange="location.href='suppliers.php?limit=' + this.value" class="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 font-bold text-slate-700 outline-none">
-                    <option value="10" <?= $limit == 10 ? 'selected' : '' ?>>10</option>
-                    <option value="25" <?= $limit == 25 ? 'selected' : '' ?>>25</option>
-                    <option value="50" <?= $limit == 50 ? 'selected' : '' ?>>50</option>
-                </select>
-                <span class="text-slate-600">entries</span>
-            </div>
+            <span class="text-slate-600 font-medium">Records load in chunks of 80</span>
             <div class="flex items-center gap-1.5">
                 <span class="text-slate-500 font-bold text-xs">Search:</span>
                 <input type="text" id="supplier-table-search" onkeyup="filterSupplierTable(this.value)" class="px-3 py-1 rounded-xl border border-slate-200 text-xs outline-none">
@@ -174,8 +163,8 @@ $totalPages = ceil($totalRecords / $limit);
                             'name' => $s['name'],
                             'phone' => $s['phone'],
                             'address' => $s['address'],
-                            'balance' => $balance
-                        ]));
+                            'balance' => $balance,
+                        ], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8');
                     ?>
                     <tr class="hover:bg-slate-50 transition-colors">
                         <td class="py-3 px-4 font-mono font-black text-red-600">#<?= $s['id'] ?></td>
@@ -197,10 +186,10 @@ $totalPages = ceil($totalRecords / $limit);
                         <!-- Actions (Edit, Delete) -->
                         <td class="py-3 px-4 text-center">
                             <div class="inline-flex items-center gap-1.5">
-                                <button type="button" onclick="openEditSupplierModal(<?= $sJson ?>)" class="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] shadow-xs transition-colors cursor-pointer">
+                                <button type="button" data-supplier-action="edit" data-supplier="<?= $sJson ?>" class="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] shadow-xs transition-colors cursor-pointer">
                                     Edit
                                 </button>
-                                <button type="button" onclick="confirmDeleteSupplier(<?= $s['id'] ?>, '<?= addslashes($s['name']) ?>')" class="px-2.5 py-1 rounded-md border border-red-200 text-red-600 hover:bg-red-50 font-bold text-[11px] transition-colors cursor-pointer">
+                                <button type="button" data-supplier-action="delete" data-id="<?= (int) $s['id'] ?>" data-name="<?= htmlspecialchars($s['name'], ENT_QUOTES, 'UTF-8') ?>" class="px-2.5 py-1 rounded-md border border-red-200 text-red-600 hover:bg-red-50 font-bold text-[11px] transition-colors cursor-pointer">
                                     Delete
                                 </button>
                             </div>
@@ -212,18 +201,12 @@ $totalPages = ceil($totalRecords / $limit);
             </table>
         </div>
 
-        <!-- Pagination Bar (Image 3) -->
         <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600 font-medium">
-            <span>Showing 1 to <?= count($suppliers) ?> of <?= $totalRecords ?> entries</span>
-            <div class="flex items-center gap-1">
-                <button type="button" <?= $page <= 1 ? 'disabled' : '' ?> onclick="location.href='suppliers.php?p=<?= $page - 1 ?>&limit=<?= $limit ?>'" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-bold text-slate-500 disabled:opacity-50">Previous</button>
-                <?php for ($i = 1; $i <= max(1, $totalPages); $i++): ?>
-                    <a href="suppliers.php?p=<?= $i ?>&limit=<?= $limit ?>" class="w-7 h-7 rounded-lg flex items-center justify-center font-bold <?= $i == $page ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700 hover:bg-slate-300' ?>">
-                        <?= $i ?>
-                    </a>
-                <?php endfor; ?>
-                <button type="button" <?= $page >= $totalPages ? 'disabled' : '' ?> onclick="location.href='suppliers.php?p=<?= $page + 1 ?>&limit=<?= $limit ?>'" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-bold text-slate-500 disabled:opacity-50">Next</button>
-            </div>
+            <span id="suppliers-list-info" aria-live="polite"></span>
+            <button id="suppliers-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-red-600 text-white font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -238,7 +221,7 @@ $totalPages = ceil($totalRecords / $limit);
             </button>
         </div>
 
-        <form method="POST" class="p-5 space-y-4 text-xs">
+        <form method="POST" id="edit-supplier-form" class="p-5 space-y-4 text-xs">
             <input type="hidden" name="action" value="edit_supplier">
             <input type="hidden" name="supplier_id" id="edit-sup-id">
 
@@ -281,6 +264,7 @@ $totalPages = ceil($totalRecords / $limit);
     <input type="hidden" name="supplier_id" id="delete-sup-id">
 </form>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 function openEditSupplierModal(s) {
     document.getElementById('edit-sup-id').value = s.id;
@@ -297,10 +281,55 @@ function closeEditSupplierModal() {
 
 function confirmDeleteSupplier(id, name) {
     if (confirm(`Are you sure you want to delete supplier "${name}"?`)) {
+        clearSupplierListCache();
         document.getElementById('delete-sup-id').value = id;
         document.getElementById('delete-sup-form').submit();
     }
 }
+
+function escapeSupplierValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderSupplierRow(supplier) {
+    const balance = Number(supplier.balance || supplier.current_balance || 0);
+    const data = Object.assign({}, supplier, { balance });
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-4 font-mono font-black text-red-600">#${Number(supplier.id)}</td>
+        <td class="py-3 px-4 font-black text-slate-900 uppercase">${escapeSupplierValue(supplier.name)}</td>
+        <td class="py-3 px-4 font-mono text-slate-700 font-semibold">${escapeSupplierValue(supplier.phone || '-')}</td>
+        <td class="py-3 px-4 font-bold text-slate-600 uppercase">${escapeSupplierValue(supplier.address || 'BOORAMA')}</td>
+        <td class="py-3 px-4 text-right font-mono font-black ${balance > 0 ? 'text-red-600' : 'text-emerald-600'}">$${balance.toFixed(2)}</td>
+        <td class="py-3 px-4 text-center text-slate-600">${escapeSupplierValue(supplier.created_user || 'N/A')}</td>
+        <td class="py-3 px-4 text-center font-mono text-slate-500 text-[11px]">${escapeSupplierValue(supplier.joined_at || '2026-02-21')}</td>
+        <td class="py-3 px-4 text-center">
+            <div class="inline-flex items-center gap-1.5">
+                <button type="button" data-supplier-action="edit" data-supplier="${escapeSupplierValue(JSON.stringify(data))}" class="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white font-bold text-[11px]">Edit</button>
+                <button type="button" data-supplier-action="delete" data-id="${Number(supplier.id)}" data-name="${escapeSupplierValue(supplier.name)}" class="px-2.5 py-1 rounded-md border border-red-200 text-red-600 hover:bg-red-50 font-bold text-[11px]">Delete</button>
+            </div>
+        </td>`;
+    return row;
+}
+
+function clearSupplierListCache() {
+    window.clearLazyListCache('suppliers');
+}
+
+document.getElementById('suppliers-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-supplier-action]');
+    if (!button) return;
+    if (button.dataset.supplierAction === 'edit') {
+        openEditSupplierModal(JSON.parse(button.dataset.supplier));
+    } else {
+        confirmDeleteSupplier(Number(button.dataset.id), button.dataset.name);
+    }
+});
+
+document.getElementById('edit-supplier-form')?.addEventListener('submit', clearSupplierListCache);
 
 function filterSupplierTable(val) {
     const q = val.toLowerCase();
@@ -310,6 +339,26 @@ function filterSupplierTable(val) {
         r.style.display = text.includes(q) ? '' : 'none';
     });
 }
+
+window.initLazyList({
+    endpoint: 'api/list_suppliers.php',
+    cacheNamespace: 'suppliers',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'suppliers-tbody',
+    infoId: 'suppliers-list-info',
+    buttonId: 'suppliers-load-more',
+    initialCount: <?= count($suppliers) ?>,
+    total: <?= $totalRecords ?>,
+    hasMore: <?= $totalRecords > count($suppliers) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'supplier_name' => $nameQ,
+        'phone' => $phoneQ,
+        'address' => $addressQ,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderSupplierRow,
+    onRows: () => filterSupplierTable(document.getElementById('supplier-table-search').value),
+    onError: (error) => alert(`Could not load more suppliers: ${error.message}`),
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

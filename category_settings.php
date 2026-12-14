@@ -129,12 +129,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 // Fetch all categories for subcategory dropdown
 $allCategories = $pdo->query("SELECT * FROM categories ORDER BY name ASC")->fetchAll();
 
-// Data fetching with pagination for current tab
+// Fetch the first chunk for the current tab.
 $searchQ = trim($_GET['search'] ?? '');
-$limit = intval($_GET['limit'] ?? 10);
-if ($limit <= 0) $limit = 10;
-$page = max(1, intval($_GET['p'] ?? 1));
-$offset = ($page - 1) * $limit;
+$limit = 80;
+$offset = 0;
 
 if ($activeTab === 'category') {
     $where = "WHERE 1=1";
@@ -152,7 +150,6 @@ if ($activeTab === 'category') {
     $totalRows = $pdo->query("SELECT COUNT(*) FROM measurements $where")->fetchColumn();
     $listData = $pdo->query("SELECT * FROM measurements $where ORDER BY id ASC LIMIT $limit OFFSET $offset")->fetchAll();
 }
-$totalPages = ceil($totalRows / $limit);
 ?>
 
 <main class="space-y-4 animate-fade-in">
@@ -380,21 +377,9 @@ $totalPages = ceil($totalRows / $limit);
                 </div>
 
                 <div class="flex items-center gap-3 text-xs">
-                    <!-- Show entries dropdown -->
-                    <div class="flex items-center gap-1.5 text-slate-600">
-                        <span>Show</span>
-                        <select onchange="location.href='category_settings.php?tab=<?= $activeTab ?>&limit=' + this.value + '&search=<?= urlencode($searchQ) ?>'" class="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 font-bold text-slate-700 outline-none">
-                            <option value="10" <?= $limit == 10 ? 'selected' : '' ?>>10</option>
-                            <option value="25" <?= $limit == 25 ? 'selected' : '' ?>>25</option>
-                            <option value="50" <?= $limit == 50 ? 'selected' : '' ?>>50</option>
-                        </select>
-                        <span>entries</span>
-                    </div>
-
                     <!-- Search Input -->
                     <form method="GET" class="flex items-center gap-1.5">
                         <input type="hidden" name="tab" value="<?= $activeTab ?>">
-                        <input type="hidden" name="limit" value="<?= $limit ?>">
                         <span class="text-slate-500 font-bold">Search:</span>
                         <input type="text" name="search" value="<?= htmlspecialchars($searchQ) ?>" class="px-2.5 py-1 rounded-lg border border-slate-200 text-xs outline-none focus:border-blue-600 w-36 sm:w-48">
                     </form>
@@ -424,14 +409,7 @@ $totalPages = ceil($totalRows / $limit);
                             <?php endif; ?>
                         </tr>
                     </thead>
-                    <tbody class="divide-y divide-slate-100">
-                        <?php if (empty($listData)): ?>
-                            <tr>
-                                <td colspan="5" class="py-10 text-center text-slate-400 font-medium">
-                                    No records found.
-                                </td>
-                            </tr>
-                        <?php else: ?>
+                    <tbody id="category-settings-tbody" class="divide-y divide-slate-100">
                             <?php foreach ($listData as $idx => $row): 
                                 $rowNo = $offset + $idx + 1;
                                 $isActive = ($row['status'] ?? 'Active') === 'Active';
@@ -499,53 +477,16 @@ $totalPages = ceil($totalRows / $limit);
                                 <?php endif; ?>
                             </tr>
                             <?php endforeach; ?>
-                        <?php endif; ?>
                     </tbody>
                 </table>
             </div>
 
-            <!-- Footer: Pagination (Matching Image) -->
             <div class="p-3.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <span class="text-slate-500 font-medium">
-                    Showing <?= min($offset + 1, $totalRows) ?> to <?= min($offset + $limit, $totalRows) ?> of <?= $totalRows ?> entries
-                </span>
-
-                <div class="inline-flex items-center gap-1">
-                    <!-- Previous -->
-                    <?php if ($page > 1): ?>
-                        <a href="category_settings.php?tab=<?= $activeTab ?>&p=<?= $page - 1 ?>&limit=<?= $limit ?>&search=<?= urlencode($searchQ) ?>" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 font-bold transition-colors">
-                            Previous
-                        </a>
-                    <?php else: ?>
-                        <span class="px-3 py-1.5 rounded-lg border border-slate-100 text-slate-300 font-bold cursor-not-allowed">
-                            Previous
-                        </span>
-                    <?php endif; ?>
-
-                    <!-- Page Numbers -->
-                    <?php for ($i = 1; $i <= max(1, $totalPages); $i++): ?>
-                        <?php if ($i == $page): ?>
-                            <span class="w-8 h-8 rounded-lg bg-blue-600 text-white font-extrabold flex items-center justify-center shadow-xs">
-                                <?= $i ?>
-                            </span>
-                        <?php else: ?>
-                            <a href="category_settings.php?tab=<?= $activeTab ?>&p=<?= $i ?>&limit=<?= $limit ?>&search=<?= urlencode($searchQ) ?>" class="w-8 h-8 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 font-bold flex items-center justify-center transition-colors">
-                                <?= $i ?>
-                            </a>
-                        <?php endif; ?>
-                    <?php endfor; ?>
-
-                    <!-- Next -->
-                    <?php if ($page < $totalPages): ?>
-                        <a href="category_settings.php?tab=<?= $activeTab ?>&p=<?= $page + 1 ?>&limit=<?= $limit ?>&search=<?= urlencode($searchQ) ?>" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 font-bold transition-colors">
-                            Next
-                        </a>
-                    <?php else: ?>
-                        <span class="px-3 py-1.5 rounded-lg border border-slate-100 text-slate-300 font-bold cursor-not-allowed">
-                            Next
-                        </span>
-                    <?php endif; ?>
-                </div>
+                <span id="category-settings-list-info" class="text-slate-500 font-medium" aria-live="polite"></span>
+                <button id="category-settings-load-more" type="button" hidden
+                    class="px-4 py-2 rounded-lg bg-blue-600 text-white font-bold hover:bg-blue-700 disabled:opacity-50">
+                    Load more
+                </button>
             </div>
         </div>
     </div>
@@ -621,6 +562,7 @@ $totalPages = ceil($totalRows / $limit);
     <input type="hidden" name="id" id="delete-id">
 </form>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 function openEditModal(type, data) {
     document.getElementById('edit-id').value = data.id;
@@ -668,11 +610,82 @@ function closeEditModal() {
 
 function confirmDelete(action, id, name) {
     if (confirm("Are you sure you want to delete '" + name + "'?")) {
+        clearCategoryListCaches();
         document.getElementById('delete-action').value = action;
         document.getElementById('delete-id').value = id;
         document.getElementById('delete-form').submit();
     }
 }
+
+function escapeCategoryListValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderCategorySetting(rowData) {
+    const type = <?= json_encode($activeTab) ?>;
+    const data = Object.assign({}, rowData);
+    const isActive = data.status === 'Active';
+    const statusClass = isActive ? 'bg-emerald-700 text-white' : 'bg-rose-100 text-rose-700';
+    const encoded = escapeCategoryListValue(JSON.stringify(data));
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/60 transition-colors';
+    let columns = `<td class="py-3 px-4 font-mono font-medium text-slate-500">${Number(data.row_number)}</td>`;
+
+    if (type === 'category') {
+        columns += `<td class="py-3 px-4 font-black text-slate-800 tracking-tight uppercase">${escapeCategoryListValue(data.name)}</td>`;
+    } else if (type === 'subcategory') {
+        columns += `<td class="py-3 px-4 font-black text-slate-800 tracking-tight">${escapeCategoryListValue(data.name)}</td>`
+            + `<td class="py-3 px-4 font-bold text-blue-600 uppercase">${escapeCategoryListValue(data.category_name)}</td>`;
+    } else {
+        columns += `<td class="py-3 px-4 font-black text-slate-800 tracking-tight">${escapeCategoryListValue(data.name)}</td>`
+            + `<td class="py-3 px-4 font-mono font-bold text-slate-700">${escapeCategoryListValue(data.symbol)}</td>`;
+    }
+
+    columns += `<td class="py-3 px-4"><span class="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-extrabold ${statusClass}">${escapeCategoryListValue(data.status)}</span></td>`
+        + `<td class="py-3 px-4 text-center"><div class="inline-flex items-center gap-1.5">`
+        + `<button type="button" data-category-action="edit" data-item="${encoded}" class="w-7 h-7 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white flex items-center justify-center" title="Edit">Edit</button>`
+        + `<button type="button" data-category-action="delete" data-id="${Number(data.id)}" data-name="${escapeCategoryListValue(data.name)}" class="w-7 h-7 rounded-md bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center" title="Delete">Delete</button>`
+        + '</div></td>';
+    row.innerHTML = columns;
+    return row;
+}
+
+document.getElementById('category-settings-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-category-action]');
+    if (!button) return;
+    const tab = <?= json_encode($activeTab) ?>;
+    if (button.dataset.categoryAction === 'edit') {
+        openEditModal(tab, JSON.parse(button.dataset.item));
+    } else {
+        confirmDelete(`delete_${tab}`, Number(button.dataset.id), button.dataset.name);
+    }
+});
+
+const clearCategoryListCaches = () => {
+    window.clearLazyListCache('category_settings');
+    window.clearLazyListCache('inventory');
+    window.clearLazyListCache('low_inventory');
+};
+document.querySelectorAll('form[method="POST"]').forEach((form) => {
+    form.addEventListener('submit', clearCategoryListCaches);
+});
+
+window.initLazyList({
+    endpoint: 'api/list_category_settings.php',
+    cacheNamespace: 'category_settings',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'category-settings-tbody',
+    infoId: 'category-settings-list-info',
+    buttonId: 'category-settings-load-more',
+    initialCount: <?= count($listData) ?>,
+    total: <?= (int) $totalRows ?>,
+    hasMore: <?= (int) $totalRows > count($listData) ? 'true' : 'false' ?>,
+    params: <?= json_encode(['tab' => $activeTab, 'search' => $searchQ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderCategorySetting,
+    onError: (error) => alert(`Could not load more records: ${error.message}`),
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>
