@@ -147,8 +147,10 @@ $query = "
     (SELECT COUNT(*) FROM repair_jobs j WHERE j.technician_id = t.id) AS assigned_jobs
     FROM technicians t
     ORDER BY t.id ASC
+    LIMIT 80
 ";
 $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
+$totalTechnicians = (int) $pdo->query("SELECT COUNT(*) FROM technicians")->fetchColumn();
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -261,7 +263,7 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                         <th class="py-3 px-4 text-right">Actions</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="technicians-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($technicians)): ?>
                         <tr>
                             <td colspan="7" class="py-8 text-center text-slate-400 font-medium">
@@ -318,14 +320,12 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                                 <td class="py-3 px-4 text-right">
                                     <div class="flex items-center justify-end gap-1.5">
                                         <!-- Edit -->
-                                        <button type="button" 
-                                                onclick="openEditTechModal(<?= htmlspecialchars(json_encode($t)) ?>)"
+                                        <button type="button" data-technician-action="edit" data-technician="<?= htmlspecialchars(json_encode($t, JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8') ?>"
                                                 class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors" title="Edit">
                                             <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
                                         </button>
                                         <!-- Settle / Payout Balance -->
-                                        <button type="button" 
-                                                onclick="openSettleModal(<?= $t['id'] ?>, '<?= htmlspecialchars(addslashes($t['name'])) ?>', <?= $t['balance'] ?>)"
+                                        <button type="button" data-technician-action="settle" data-id="<?= (int) $t['id'] ?>" data-name="<?= htmlspecialchars($t['name'], ENT_QUOTES, 'UTF-8') ?>" data-balance="<?= htmlspecialchars((string) $t['balance'], ENT_QUOTES, 'UTF-8') ?>"
                                                 class="w-7 h-7 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 flex items-center justify-center transition-colors" title="Pay / Settle Balance">
                                             <i data-lucide="banknote" class="w-3.5 h-3.5"></i>
                                         </button>
@@ -335,11 +335,10 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                                             <i data-lucide="clipboard-list" class="w-3.5 h-3.5"></i>
                                         </a>
                                         <!-- Delete -->
-                                        <a href="technicians.php?delete_id=<?= $t['id'] ?>" 
-                                           onclick="return confirm('Ma hubtaa inaad tirtirto farsamayaqaankan?');"
+                                        <button type="button" data-technician-action="delete" data-id="<?= (int) $t['id'] ?>" data-name="<?= htmlspecialchars($t['name'], ENT_QUOTES, 'UTF-8') ?>"
                                            class="w-7 h-7 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center transition-colors" title="Delete">
                                             <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                                        </a>
+                                        </button>
                                     </div>
                                 </td>
                             </tr>
@@ -347,6 +346,12 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
                     <?php endif; ?>
                 </tbody>
             </table>
+        </div>
+        <div class="p-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+            <span id="technicians-list-info" class="text-slate-500 font-medium"></span>
+            <button type="button" id="technicians-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -450,7 +455,65 @@ $technicians = $pdo->query($query)->fetchAll(PDO::FETCH_ASSOC);
     </div>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+function escapeTechnicianValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderTechnicianRow(technician, index) {
+    const balance = Number(technician.balance || technician.current_balance || 0);
+    const data = Object.assign({}, technician, { balance, name: technician.name || technician.full_name || '' });
+    const payload = escapeTechnicianValue(JSON.stringify(data));
+    const initial = escapeTechnicianValue(data.name.slice(0, 1).toUpperCase());
+    const active = technician.status === 'active';
+    const userId = Number(technician.user_id || 0);
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-4 text-center font-bold text-slate-400">${index}</td>
+        <td class="py-3 px-4"><div class="flex items-center gap-2.5">
+            <div class="w-7 h-7 rounded-full bg-red-100 text-red-600 font-black text-xs flex items-center justify-center shrink-0">${initial}</div>
+            <div><span class="font-bold text-slate-800 block">${escapeTechnicianValue(data.name)}</span><span class="inline-block text-[9px] font-semibold text-slate-400 bg-slate-100 px-1.5 py-0.2 rounded-md">User Account #${userId || 'N/A'}</span></div>
+        </div></td>
+        <td class="py-3 px-4 text-slate-600"><div class="flex items-center gap-1.5"><i data-lucide="phone" class="w-3 h-3 text-slate-400"></i><span>${escapeTechnicianValue(technician.phone || '-')}</span></div></td>
+        <td class="py-3 px-4 text-center"><a href="repairs.php?technician=${Number(technician.id)}" class="inline-block px-2.5 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-[10px] border border-blue-200 transition-colors">${Number(technician.assigned_jobs || 0)} Jobs</a></td>
+        <td class="py-3 px-4 text-center"><span class="inline-block px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-black text-xs border border-emerald-200">$${balance.toFixed(2)}</span></td>
+        <td class="py-3 px-4 text-center">${active
+            ? '<span class="inline-block px-2 py-0.5 rounded-full bg-emerald-600 text-white font-extrabold text-[10px] shadow-2xs">Active</span>'
+            : '<span class="inline-block px-2 py-0.5 rounded-full bg-slate-200 text-slate-600 font-extrabold text-[10px]">Inactive</span>'}</td>
+        <td class="py-3 px-4 text-right"><div class="flex items-center justify-end gap-1.5">
+            <button type="button" data-technician-action="edit" data-technician="${payload}" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors" title="Edit"><i data-lucide="edit-3" class="w-3.5 h-3.5"></i></button>
+            <button type="button" data-technician-action="settle" data-id="${Number(technician.id)}" data-name="${escapeTechnicianValue(data.name)}" data-balance="${balance}" class="w-7 h-7 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 flex items-center justify-center transition-colors" title="Pay / Settle Balance"><i data-lucide="banknote" class="w-3.5 h-3.5"></i></button>
+            <a href="repairs.php?technician=${Number(technician.id)}" class="w-7 h-7 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 flex items-center justify-center transition-colors" title="View Assigned Jobs"><i data-lucide="clipboard-list" class="w-3.5 h-3.5"></i></a>
+            <button type="button" data-technician-action="delete" data-id="${Number(technician.id)}" data-name="${escapeTechnicianValue(data.name)}" class="w-7 h-7 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center transition-colors" title="Delete"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+        </div></td>`;
+    return row;
+}
+
+function clearTechnicianListCache() {
+    window.clearLazyListCache('technicians');
+}
+
+document.getElementById('technicians-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-technician-action]');
+    if (!button) return;
+    if (button.dataset.technicianAction === 'edit') {
+        openEditTechModal(JSON.parse(button.dataset.technician));
+    } else if (button.dataset.technicianAction === 'settle') {
+        openSettleModal(Number(button.dataset.id), button.dataset.name, Number(button.dataset.balance));
+    } else if (confirm(`Ma hubtaa inaad tirtirto farsamayaqaankan (${button.dataset.name})?`)) {
+        clearTechnicianListCache();
+        window.location.href = `technicians.php?delete_id=${encodeURIComponent(button.dataset.id)}`;
+    }
+});
+
+document.querySelectorAll('form[action="technicians.php"]').forEach((form) => {
+    form.addEventListener('submit', clearTechnicianListCache);
+});
+
 function openAddTechModal() {
     document.getElementById('modal-tech-title').textContent = 'Add New Technician';
     document.getElementById('form-tech-id').value = '0';
@@ -469,7 +532,7 @@ function openEditTechModal(tech) {
     document.getElementById('form-tech-phone').value = tech.phone || '';
     document.getElementById('form-tech-specialty').value = tech.specialty || '';
     document.getElementById('form-tech-balance').value = parseFloat(tech.balance).toFixed(2);
-    document.getElementById('form-tech-status').value = tech.status;
+    document.getElementById('form-tech-status').value = tech.status === 'active' ? 'Active' : 'Inactive';
     document.getElementById('tech-modal').classList.remove('hidden');
 }
 
@@ -488,6 +551,21 @@ function openSettleModal(id, name, balance) {
 function closeSettleModal() {
     document.getElementById('settle-modal').classList.add('hidden');
 }
+
+window.initLazyList({
+    endpoint: 'api/list_technicians.php',
+    cacheNamespace: 'technicians',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'technicians-tbody',
+    infoId: 'technicians-list-info',
+    buttonId: 'technicians-load-more',
+    initialCount: <?= count($technicians) ?>,
+    total: <?= $totalTechnicians ?>,
+    hasMore: <?= $totalTechnicians > count($technicians) ? 'true' : 'false' ?>,
+    renderRow: (technician) => renderTechnicianRow(technician, document.getElementById('technicians-tbody').rows.length + 1),
+    onRows: () => window.lucide?.createIcons(),
+    onError: (error) => alert(`Could not load more technicians: ${error.message}`),
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

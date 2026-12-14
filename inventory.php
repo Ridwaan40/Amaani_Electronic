@@ -43,9 +43,8 @@ $typeFilter = strtolower(trim(is_string($_GET['type'] ?? null) ? $_GET['type'] :
 if ($typeFilter !== 'used') {
     $typeFilter = '';
 }
-$limit  = intval($_GET['limit'] ?? 10);
-if ($limit <= 0) $limit = 10;
-$page   = max(1, intval($_GET['page'] ?? 1));
+$limit = 80;
+$offset = 0;
 
 $isSuperAdmin = !empty($_SESSION['user']['is_super_admin']);
 $inventoryBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
@@ -89,8 +88,6 @@ if ($typeFilter === 'used') {
     $whereSql .= ' AND LOWER(p.item_condition) = ?';
     $queryParams[] = 'used';
 }
-$baseWhereSql = $whereSql;
-$baseParams = $queryParams;
 if (!empty($search)) {
     $whereSql .= ' AND (p.name LIKE ? OR p.sku LIKE ? OR c.name LIKE ? OR sup.name LIKE ? OR p.description LIKE ?)';
     $searchPattern = '%' . $search . '%';
@@ -100,9 +97,6 @@ if (!empty($search)) {
 $filteredQuery = $pdo->prepare('SELECT COUNT(*) ' . $fromSql . ' ' . $whereSql);
 $filteredQuery->execute($queryParams);
 $filteredCount = (int) $filteredQuery->fetchColumn();
-$totalPages    = max(1, (int) ceil($filteredCount / $limit));
-if ($page > $totalPages) $page = $totalPages;
-$offset = ($page - 1) * $limit;
 
 $sql = 'SELECT p.*, p.sku AS code, COALESCE(c.name, \'\') AS category, '
     . "COALESCE(NULLIF(u.code, ''), u.name, 'Pcs') AS unit, "
@@ -114,10 +108,6 @@ $productsQuery = $pdo->prepare($sql);
 $productsQuery->execute($queryParams);
 $products = $productsQuery->fetchAll(PDO::FETCH_ASSOC);
 
-$totalQuery = $pdo->prepare('SELECT COUNT(*) ' . $fromSql . ' ' . $baseWhereSql);
-$totalQuery->execute($baseParams);
-$totalCount = (int) $totalQuery->fetchColumn();
-
 // Fetch active Categories and Sub Categories for Edit Modal dropdown
 $categoriesList = $pdo->query("SELECT name FROM categories WHERE status = 'Active' ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
 if (empty($categoriesList)) {
@@ -125,17 +115,52 @@ if (empty($categoriesList)) {
 }
 $subCategoriesList = $pdo->query("SELECT category_name, name FROM sub_categories WHERE status = 'Active' ORDER BY name ASC")->fetchAll();
 
-// Calculate Average Cost dynamically from Purchases (purchase_items)
+// Calculate branch-weighted average cost and purchase batches only for this chunk.
 $avgCosts = [];
-try {
-    $avgRows = $pdo->query("SELECT LOWER(TRIM(product_name)) as p_name, SUM(total_cost) / NULLIF(SUM(qty), 0) AS avg_cost, COUNT(*) as batch_count FROM purchase_items GROUP BY LOWER(TRIM(product_name))")->fetchAll();
-    foreach ($avgRows as $ar) {
-        $avgCosts[$ar['p_name']] = [
-            'avg_cost' => floatval($ar['avg_cost']),
-            'batch_count' => intval($ar['batch_count'])
+$productIds = array_values(array_unique(array_map(
+    static fn(array $product): int => (int) $product['id'],
+    $products
+)));
+if ($productIds !== []) {
+    $idPlaceholders = implode(',', array_fill(0, count($productIds), '?'));
+    $stockWhere = "WHERE product_id IN ({$idPlaceholders})";
+    $stockParams = $productIds;
+    if (!$allBranchesSelected) {
+        $stockWhere .= ' AND branch_id = ?';
+        $stockParams[] = $inventoryBranchId;
+    }
+    $stockCostQuery = $pdo->prepare(
+        'SELECT product_id, SUM(qty_on_hand * avg_cost) / NULLIF(SUM(qty_on_hand), 0) AS avg_cost '
+        . "FROM stock_balances {$stockWhere} GROUP BY product_id"
+    );
+    $stockCostQuery->execute($stockParams);
+    foreach ($stockCostQuery->fetchAll(PDO::FETCH_ASSOC) as $costRow) {
+        $avgCosts[(int) $costRow['product_id']] = [
+            'avg_cost' => (float) $costRow['avg_cost'],
+            'batch_count' => 0,
         ];
     }
-} catch (Exception $e) {}
+
+    $purchaseWhere = "WHERE pi.product_id IN ({$idPlaceholders}) AND pu.status = 'received'";
+    $purchaseParams = $productIds;
+    if (!$allBranchesSelected) {
+        $purchaseWhere .= ' AND pu.branch_id = ?';
+        $purchaseParams[] = $inventoryBranchId;
+    }
+    $batchQuery = $pdo->prepare(
+        'SELECT pi.product_id, COUNT(*) AS batch_count '
+        . "FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id {$purchaseWhere} "
+        . 'GROUP BY pi.product_id'
+    );
+    $batchQuery->execute($purchaseParams);
+    foreach ($batchQuery->fetchAll(PDO::FETCH_ASSOC) as $batchRow) {
+        $productId = (int) $batchRow['product_id'];
+        if (!isset($avgCosts[$productId])) {
+            $avgCosts[$productId] = ['avg_cost' => 0.0, 'batch_count' => 0];
+        }
+        $avgCosts[$productId]['batch_count'] = (int) $batchRow['batch_count'];
+    }
+}
 ?>
 
 <main class="space-y-4 animate-fade-in">
@@ -177,7 +202,6 @@ try {
         <!-- Search & Filter -->
         <form method="GET" class="flex items-center gap-2 w-full sm:w-auto">
             <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch, ENT_QUOTES, 'UTF-8') ?>">
-            <input type="hidden" name="limit" value="<?= $limit ?>">
             <?php if ($typeFilter !== ''): ?>
                 <input type="hidden" name="type" value="<?= htmlspecialchars($typeFilter, ENT_QUOTES, 'UTF-8') ?>">
             <?php endif; ?>
@@ -193,31 +217,13 @@ try {
             <?php endif; ?>
         </form>
 
-        <!-- Show entries selector -->
-        <form method="GET" class="flex items-center gap-2 text-xs text-slate-600 self-end sm:self-auto">
-            <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch, ENT_QUOTES, 'UTF-8') ?>">
-            <?php if (!empty($search)): ?>
-                <input type="hidden" name="q" value="<?= htmlspecialchars($search) ?>">
-            <?php endif; ?>
-            <?php if ($typeFilter !== ''): ?>
-                <input type="hidden" name="type" value="<?= htmlspecialchars($typeFilter, ENT_QUOTES, 'UTF-8') ?>">
-            <?php endif; ?>
-            <span class="font-bold flex items-center gap-1">
-                <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5 text-blue-500"></i> Show
-            </span>
-            <select name="limit" onchange="this.form.submit()" class="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold text-slate-700 outline-none cursor-pointer">
-                <option value="10" <?= $limit == 10 ? 'selected' : '' ?>>10 entries</option>
-                <option value="25" <?= $limit == 25 ? 'selected' : '' ?>>25 entries</option>
-                <option value="50" <?= $limit == 50 ? 'selected' : '' ?>>50 entries</option>
-                <option value="100" <?= $limit == 100 ? 'selected' : '' ?>>100 entries</option>
-            </select>
-        </form>
+        <span class="text-xs font-medium text-slate-500">Records load in chunks of 80</span>
     </div>
 
     <!-- Inventory Table (Image 3: Bright Red Header Bar) -->
     <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
         <div class="overflow-x-auto">
-            <table class="w-full text-left text-xs whitespace-nowrap">
+            <table id="inventory-table" class="w-full text-left text-xs whitespace-nowrap">
                 <!-- Red Table Header as in Image 3 -->
                 <thead class="bg-red-600 text-white font-extrabold text-[11px] tracking-tight">
                     <tr>
@@ -234,7 +240,7 @@ try {
                         <th class="py-3 px-3 text-center">Action</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="inventory-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($products)): ?>
                     <tr>
                         <td colspan="14" class="py-12 text-center text-slate-400 font-medium">
@@ -262,7 +268,7 @@ try {
                         $notes = preg_replace('/^Subcategory:\s*[^\r\n]*(?:\r?\n)?/', '', $description);
                         
                         // Weighted average cost from purchase batches, fallback to recorded price
-                        $prodKey = strtolower(trim($p['name']));
+                        $prodKey = (int) $p['id'];
                         $hasAvg = isset($avgCosts[$prodKey]);
                         $computedAvgCost = $hasAvg ? $avgCosts[$prodKey]['avg_cost'] : floatval(($p['last_price'] > 0 ? $p['last_price'] : ($p['wholesale_price'] > 0 ? $p['wholesale_price'] : $p['retail_price'])) ?: 0);
                         $batchCount = $hasAvg ? $avgCosts[$prodKey]['batch_count'] : 0;
@@ -382,61 +388,12 @@ try {
         </div>
         <div class="p-4 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 font-medium">
             <div>
-                <?php
-                $startItem = $filteredCount > 0 ? $offset + 1 : 0;
-                $endItem   = min($offset + $limit, $filteredCount);
-                ?>
-                Showing <span class="font-bold text-slate-700">                <?= $startItem ?></span> to <span class="font-bold text-slate-700"><?= $endItem ?></span> of <span class="font-bold text-slate-700"><?= $filteredCount ?></span> entries<?= !empty($search) ? " (filtered from $totalCount total)" : '' ?>
+                <span id="inventory-list-info" aria-live="polite"></span>
             </div>
-
-            <?php if ($totalPages > 1): ?>
-            <div class="inline-flex items-center gap-1 flex-wrap">
-                <?php
-                $queryArguments = [
-                    'branch' => $currentBranch,
-                    'limit' => $limit,
-                ];
-                if ($typeFilter !== '') {
-                    $queryArguments['type'] = $typeFilter;
-                }
-                if (!empty($search)) {
-                    $queryArguments['q'] = $search;
-                }
-                $baseQuery = http_build_query($queryArguments);
-                $winStart  = max(1, $page - 2);
-                $winEnd    = min($totalPages, $winStart + 4);
-                $winStart  = max(1, $winEnd - 4);
-                ?>
-                <a href="?page=<?= max(1, $page - 1) ?>&<?= $baseQuery ?>"
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 font-bold hover:bg-slate-100 <?= $page <= 1 ? 'pointer-events-none opacity-50' : '' ?>">
-                    Previous
-                </a>
-
-                <?php if ($winStart > 1): ?>
-                    <a href="?page=1&<?= $baseQuery ?>" class="px-3 py-1.5 rounded-lg font-bold bg-slate-500 text-white hover:bg-slate-600">1</a>
-                    <?php if ($winStart > 2): ?><span class="px-1.5 text-slate-400 font-bold">...</span><?php endif; ?>
-                <?php endif; ?>
-
-                <?php for ($pg = $winStart; $pg <= $winEnd; $pg++): ?>
-                    <a href="?page=<?= $pg ?>&<?= $baseQuery ?>"
-                       class="px-3 py-1.5 rounded-lg font-bold <?= $pg === $page ? 'bg-red-600 text-white shadow-xs' : 'bg-slate-500 text-white hover:bg-slate-600' ?>">
-                        <?= $pg ?>
-                    </a>
-                <?php endfor; ?>
-
-                <?php if ($winEnd < $totalPages): ?>
-                    <?php if ($winEnd < $totalPages - 1): ?><span class="px-1.5 text-slate-400 font-bold">...</span><?php endif; ?>
-                    <a href="?page=<?= $totalPages ?>&<?= $baseQuery ?>" class="px-3 py-1.5 rounded-lg font-bold bg-slate-500 text-white hover:bg-slate-600"><?= $totalPages ?></a>
-                <?php endif; ?>
-
-                <a href="?page=<?= min($totalPages, $page + 1) ?>&<?= $baseQuery ?>"
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 font-bold hover:bg-slate-100 <?= $page >= $totalPages ? 'pointer-events-none opacity-50' : '' ?>">
-                    Next
-                </a>
-            </div>
-            <?php else: ?>
-                <span class="font-bold">AMAANI ELECTRONICS ERP</span>
-            <?php endif; ?>
+            <button id="inventory-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -585,7 +542,7 @@ try {
             </button>
         </div>
 
-        <form method="POST" class="p-5 space-y-4">
+        <form method="POST" id="edit-product-form" class="p-5 space-y-4">
             <input type="hidden" name="action" value="edit_product">
             <input type="hidden" name="product_id" id="edit-id">
 
@@ -656,6 +613,7 @@ try {
     <input type="hidden" name="product_id" id="delete-id">
 </form>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 let activeProductObj = null;
 const allSubCategories = <?= json_encode($subCategoriesList) ?>;
@@ -764,10 +722,132 @@ function closeEditProduct() {
 
 function confirmDeleteProduct(id, name) {
     if (confirm(`Are you sure you want to delete product "${name}" from inventory?`)) {
+        clearInventoryCaches();
         document.getElementById('delete-id').value = id;
         document.getElementById('delete-form').submit();
     }
 }
+
+function inventoryEscape(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function getInventoryProductData(product) {
+    const description = String(product.description ?? '');
+    const condition = String(product.type ?? product.item_condition ?? 'new');
+    let subcategory = 'General';
+    const subcategoryMatch = description.match(/(?:^|\n)Subcategory:\s*([^\r\n]+)/);
+    if (subcategoryMatch) {
+        subcategory = subcategoryMatch[1].trim();
+    } else if (condition && !['new', 'used'].includes(condition.toLowerCase())) {
+        subcategory = condition;
+    }
+
+    const notes = description.replace(/^Subcategory:\s*[^\r\n]*(?:\r?\n)?/, '').trim();
+    const lastPrice = Number(product.last_price || product.last_cost || 0);
+    const wholesalePrice = Number(product.wholesale_price || 0);
+    const retailPrice = Number(product.retail_price || 0);
+
+    return {
+        id: Number(product.id),
+        name: String(product.name || ''),
+        code: String(product.code || product.sku || `SKU-${product.id}`),
+        category: String(product.category || ''),
+        subcategory,
+        type: subcategory,
+        unit: String(product.unit || 'Pcs'),
+        qty: Number(product.stock_qty || 0),
+        isActive: Number(product.stock_qty || 0) > 0,
+        avgCost: Number(product.avg_cost || (lastPrice > 0 ? lastPrice : (wholesalePrice > 0 ? wholesalePrice : retailPrice))),
+        lastPrice,
+        wholesalePrice,
+        batchCount: Number(product.batch_count || 0),
+        retailPrice,
+        supplier: String(product.supplier || '-'),
+        barcode: String(product.barcode || `20000${product.id}001`),
+        created: String(product.created_at || '2026-09-19'),
+        createdUser: String(product.created_user || 'Admin'),
+        notes,
+    };
+}
+
+function renderInventoryProduct(product) {
+    const data = getInventoryProductData(product);
+    const condition = String(product.type || 'new');
+    const status = data.isActive
+        ? '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Active</span>'
+        : '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-red-50 text-red-700 border border-red-200"><span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> Empty</span>';
+    const itemData = inventoryEscape(JSON.stringify(data));
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50 transition-colors';
+    row.innerHTML = `
+        <td class="py-2.5 px-3 font-mono font-bold text-slate-500">${Number(product.row_number)}</td>
+        <td class="py-2.5 px-3 font-bold text-slate-800">${inventoryEscape(product.name)}</td>
+        <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-mono text-[11px] font-semibold border border-slate-200">${inventoryEscape(data.code)}</span></td>
+        <td class="py-2.5 px-3 text-slate-700">
+            <div class="flex flex-col items-start gap-1">
+                <span class="font-bold">${inventoryEscape(data.subcategory)}</span>
+                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase ${condition.toLowerCase() === 'used' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}">${inventoryEscape(condition.replaceAll('_', ' ').replace(/^./, (letter) => letter.toUpperCase()))}</span>
+            </div>
+        </td>
+        <td class="py-2.5 px-3 text-center">${status}</td>
+        <td class="py-2.5 px-3 text-center font-mono font-bold text-slate-800">${data.qty.toFixed(2)}</td>
+        <td class="py-2.5 px-3 text-right font-mono font-bold text-slate-700">
+            ${data.avgCost > 0 ? `$${data.avgCost.toFixed(2)}` : '-'}
+            ${data.batchCount > 1 ? `<span class="block text-[9px] text-blue-600 font-sans font-semibold">${data.batchCount} batches</span>` : ''}
+        </td>
+        <td class="py-2.5 px-3 text-right font-mono font-black text-emerald-600 text-sm">$${data.retailPrice.toFixed(2)}</td>
+        <td class="py-2.5 px-3 text-center text-slate-500 font-mono text-[11px]">${inventoryEscape(data.created)}</td>
+        <td class="py-2.5 px-3 text-center text-slate-600 font-medium">${inventoryEscape(data.createdUser)}</td>
+        <td class="py-2.5 px-3 text-center">
+            <div class="inline-flex items-center gap-1 bg-slate-50 p-1 rounded-xl border border-slate-200">
+                <button type="button" data-inventory-action="view" data-product="${itemData}" class="p-1 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-white" title="View Detail">View</button>
+                <button type="button" data-inventory-action="edit" data-product="${itemData}" class="p-1 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-white" title="Edit Product">Edit</button>
+                <button type="button" data-inventory-action="delete" data-id="${data.id}" data-name="${inventoryEscape(data.name)}" class="p-1 rounded-lg text-slate-500 hover:text-red-600 hover:bg-white" title="Delete Product">Delete</button>
+            </div>
+        </td>`;
+    return row;
+}
+
+document.getElementById('inventory-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-inventory-action]');
+    if (!button) return;
+    if (button.dataset.inventoryAction === 'delete') {
+        confirmDeleteProduct(Number(button.dataset.id), button.dataset.name);
+        return;
+    }
+    const product = JSON.parse(button.dataset.product);
+    if (button.dataset.inventoryAction === 'view') openProductDetail(product);
+    if (button.dataset.inventoryAction === 'edit') openEditProduct(product);
+});
+
+const clearInventoryCaches = () => {
+    window.clearLazyListCache('inventory');
+    window.clearLazyListCache('low_inventory');
+};
+document.getElementById('edit-product-form')?.addEventListener('submit', clearInventoryCaches);
+document.getElementById('delete-form')?.addEventListener('submit', clearInventoryCaches);
+
+window.initLazyList({
+    endpoint: 'api/list_inventory.php',
+    cacheNamespace: 'inventory',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'inventory-tbody',
+    infoId: 'inventory-list-info',
+    buttonId: 'inventory-load-more',
+    initialCount: <?= count($products) ?>,
+    total: <?= $filteredCount ?>,
+    hasMore: <?= $filteredCount > count($products) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'branch' => $currentBranch,
+        'q' => $search,
+        'type' => $typeFilter,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderInventoryProduct,
+    onError: (error) => alert(`Could not load more inventory: ${error.message}`),
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

@@ -159,8 +159,12 @@ $recentSales = $db->query(
     . "FROM sale_items si LEFT JOIN products p ON p.id = si.product_id WHERE si.sale_id = s.id) AS items_summary "
     . "FROM sales s JOIN customers c ON c.id = s.customer_id JOIN branches b ON b.id = s.branch_id "
     . "WHERE " . ($isGlobalView ? '1 = 1' : 's.branch_id = ' . $branchId)
-    . " ORDER BY s.id DESC LIMIT 6"
+    . " ORDER BY s.id DESC LIMIT 80"
 )->fetch_all(MYSQLI_ASSOC);
+$recentSalesCount = (int) $db->query(
+    "SELECT COUNT(*) FROM sales s JOIN customers c ON c.id = s.customer_id JOIN branches b ON b.id = s.branch_id "
+    . "WHERE " . ($isGlobalView ? '1 = 1' : 's.branch_id = ' . $branchId)
+)->fetch_row()[0];
 
 $deptLabel = $isGlobalView ? 'All Departments (Global)' : $currentBranch;
 ?>
@@ -705,7 +709,7 @@ $deptLabel = $isGlobalView ? 'All Departments (Global)' : $currentBranch;
                             <th class="py-3 px-4 text-right">Action</th>
                         </tr>
                     </thead>
-                    <tbody class="divide-y divide-slate-100">
+                    <tbody id="dashboard-recent-sales-tbody" class="divide-y divide-slate-100">
                         <?php if (empty($recentSales)): ?>
                         <tr>
                             <td colspan="7" class="py-8 text-center text-slate-400 font-medium">No sales transactions found.</td>
@@ -753,6 +757,10 @@ $deptLabel = $isGlobalView ? 'All Departments (Global)' : $currentBranch;
                         <?php endif; ?>
                     </tbody>
                 </table>
+            </div>
+            <div class="p-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                <span id="dashboard-recent-sales-info" class="text-slate-500 font-medium"></span>
+                <button type="button" id="dashboard-recent-sales-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more</button>
             </div>
         </div>
 
@@ -835,8 +843,70 @@ $deptLabel = $isGlobalView ? 'All Departments (Global)' : $currentBranch;
     </div>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <!-- Chart.js Logic Scripts -->
 <script>
+function escapeDashboardSaleValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderDashboardRecentSale(sale) {
+    const total = Number(sale.total_sale || 0);
+    const paid = Number(sale.paid_amount || 0);
+    const dateParts = String(sale.sale_date || '').split('-');
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const dateDisplay = dateParts.length === 3
+        ? `${monthNames[Number(dateParts[1]) - 1]} ${dateParts[2]}, ${dateParts[0]}`
+        : sale.sale_date;
+    const saleData = escapeDashboardSaleValue(JSON.stringify({
+        id: sale.id,
+        invoiceNumber: sale.invoice_number,
+        customerName: sale.customer_name,
+        phone: sale.phone,
+        branch: sale.branch,
+        date: sale.sale_date,
+        returnDate: sale.return_date,
+        totalSale: total,
+        paidAmount: paid,
+        items: sale.items_summary,
+    }));
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/80 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-4 font-mono font-bold text-blue-600">${escapeDashboardSaleValue(sale.invoice_number)}</td>
+        <td class="py-3 px-4 font-bold text-slate-800">${escapeDashboardSaleValue(sale.customer_name)}</td>
+        <td class="py-3 px-4 text-slate-500">${escapeDashboardSaleValue(dateDisplay)}</td>
+        <td class="py-3 px-4"><span class="px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 text-[10px] font-bold text-slate-600">${escapeDashboardSaleValue(sale.payment_method)}</span></td>
+        <td class="py-3 px-4 text-right font-black text-slate-900">$${total.toFixed(2)}</td>
+        <td class="py-3 px-4 text-center"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${paid >= total ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'}">${paid >= total ? 'Paid' : 'Due'}</span></td>
+        <td class="py-3 px-4 text-right"><button type="button" data-dashboard-sale="${saleData}" class="text-xs font-bold text-slate-500 hover:text-slate-900 px-2 py-1 rounded-lg hover:bg-slate-100 transition-colors">View</button></td>`;
+    return row;
+}
+
+const dashboardRecentSalesList = window.initLazyList({
+    endpoint: 'api/list_dashboard_recent_sales.php',
+    cacheNamespace: 'dashboard_recent_sales',
+    userId: <?= (int) $user['id'] ?>,
+    tbodyId: 'dashboard-recent-sales-tbody',
+    infoId: 'dashboard-recent-sales-info',
+    buttonId: 'dashboard-recent-sales-load-more',
+    initialCount: <?= count($recentSales) ?>,
+    total: <?= $recentSalesCount ?>,
+    hasMore: <?= $recentSalesCount > count($recentSales) ? 'true' : 'false' ?>,
+    params: <?= json_encode(['branch' => $currentBranch], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderDashboardRecentSale,
+    onError: (error) => console.error(`Could not load dashboard sales: ${error.message}`),
+});
+
+document.getElementById('dashboard-recent-sales-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-dashboard-sale]');
+    if (button && typeof window.previewInvoice === 'function') {
+        window.previewInvoice(JSON.parse(button.dataset.dashboardSale));
+    }
+});
+
 document.addEventListener('DOMContentLoaded', function() {
     // 1. Revenue & Purchases Dynamics (Spline Area Chart)
     const dynamicsCtx = document.getElementById('dynamicsChart');

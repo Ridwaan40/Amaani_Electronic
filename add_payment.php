@@ -578,9 +578,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
 }
 </style>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/select2@4.0.13/dist/js/select2.min.js"></script>
 <script>
+document.getElementById('paymentForm')?.addEventListener('submit', () => {
+    window.clearLazyListCache('customers');
+    window.clearLazyListCache('payments');
+    window.clearLazyListCache('customer_balance_report');
+    window.clearLazyListCache('customer_history_settlements');
+    window.clearLazyListCache('financial_accounts');
+    window.clearLazyListCache('bank_statements');
+});
 const customerData = <?= json_encode($allCustomers, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
 
 function onCustomerChange(select) {

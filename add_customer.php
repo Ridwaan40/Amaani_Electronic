@@ -81,7 +81,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_customer'])) {
 
     <!-- Form Container Matching Image 1 -->
     <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-6">
-        <form method="POST" class="space-y-5">
+        <form method="POST" id="add-customer-form" class="space-y-5">
             <input type="hidden" name="save_customer" value="1">
 
             <!-- Row 1: Customer Name & Phone Number -->
@@ -131,5 +131,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_customer'])) {
         </form>
     </div>
 </main>
+
+<script src="includes/lazy_list.js?v=2"></script>
+<script>
+document.getElementById('add-customer-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('customers');
+});
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

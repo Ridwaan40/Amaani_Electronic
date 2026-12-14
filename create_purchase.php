@@ -427,7 +427,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                 <i data-lucide="x" class="w-4 h-4"></i>
             </button>
         </div>
-        <form method="POST" class="p-5 space-y-3.5 text-xs">
+        <form method="POST" id="quick-supplier-form" class="p-5 space-y-3.5 text-xs">
             <input type="hidden" name="action" value="quick_add_supplier">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
             <div>
@@ -459,8 +459,20 @@ require_once __DIR__ . '/includes/sidebar.php';
     </div>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 let purchaseItems = [];
+
+document.getElementById('main-purchase-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('purchases');
+    window.clearLazyListCache('purchase_items');
+    window.clearLazyListCache('inventory');
+    window.clearLazyListCache('low_inventory');
+    window.clearLazyListCache('suppliers');
+});
+document.getElementById('quick-supplier-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('suppliers');
+});
 
 // Autocomplete match data
 const existingProductsMap = <?= json_encode($existingProducts, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;

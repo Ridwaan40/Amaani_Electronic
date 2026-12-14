@@ -356,8 +356,18 @@ $suppliers = $pdo->query(
     </div>
 </main>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 let returnItems = [];
+
+document.getElementById('return-submit-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('purchases');
+    window.clearLazyListCache('purchase_items');
+    window.clearLazyListCache('purchase_returns');
+    window.clearLazyListCache('inventory');
+    window.clearLazyListCache('low_inventory');
+    window.clearLazyListCache('suppliers');
+});
 
 // Preset initialization if loaded with parameters
 <?php if ($presetProduct): ?>

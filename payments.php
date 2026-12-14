@@ -36,11 +36,6 @@ $filterEndDate = trim($_GET['end_date'] ?? '');
 $filterUser = trim($_GET['user'] ?? '');
 $search = trim($_GET['search'] ?? '');
 
-$perPage = intval($_GET['per_page'] ?? 10);
-if ($perPage < 5) $perPage = 10;
-$page = max(1, intval($_GET['page'] ?? 1));
-$offset = ($page - 1) * $perPage;
-
 $whereClauses = [
     "cp.purpose = 'debt_collection'",
     "cp.direction = 'in'",
@@ -87,8 +82,7 @@ $countStmt = $pdo->prepare(
     . "WHERE {$whereSql}"
 );
 $countStmt->execute($params);
-$totalRecords = $countStmt->fetchColumn();
-$totalPages = ceil($totalRecords / $perPage);
+$totalRecords = (int) $countStmt->fetchColumn();
 
 // Fetch customers with outstanding debt (balance > 0) applying matching filters
 $debtorWhere = ["c.current_balance > 0", "c.deleted_at IS NULL"];
@@ -106,14 +100,20 @@ if (!empty($search)) {
     $debtorParams[] = "%{$search}%";
     $debtorParams[] = "%{$search}%";
 }
+$debtorWhereSql = implode(" AND ", $debtorWhere);
+$debtorCountStmt = $pdo->prepare("SELECT COUNT(*) FROM customers c WHERE {$debtorWhereSql}");
+$debtorCountStmt->execute($debtorParams);
+$totalDebtors = (int) $debtorCountStmt->fetchColumn();
+$initialDebtorLimit = min(80, $totalDebtors);
 $debtorStmt = $pdo->prepare(
     "SELECT c.id, c.name, c.phone, c.current_balance AS balance FROM customers c "
-    . "WHERE " . implode(" AND ", $debtorWhere) . " ORDER BY c.current_balance DESC"
+    . "WHERE {$debtorWhereSql} ORDER BY c.current_balance DESC, c.id ASC LIMIT {$initialDebtorLimit}"
 );
 $debtorStmt->execute($debtorParams);
 $debtors = $debtorStmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Fetch data
+$initialPaymentLimit = max(0, 80 - count($debtors));
 $sql = "
     SELECT cp.id, cp.payment_no AS invoice_number, c.name AS customer_name, c.phone AS customer_phone,
         cp.created_at AS paid_at, u.full_name AS created_user,
@@ -126,11 +126,12 @@ $sql = "
     JOIN branches b ON b.id = cp.branch_id
     WHERE {$whereSql}
     ORDER BY cp.id DESC
-    LIMIT {$perPage} OFFSET {$offset}
+    LIMIT {$initialPaymentLimit}
 ";
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$totalPaymentListRecords = $totalDebtors + $totalRecords;
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -209,25 +210,9 @@ $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     <!-- Table Card matching Image 4 -->
     <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
-        <!-- Controls: Show per page & Search -->
+        <!-- Controls: chunk information and search -->
         <div class="p-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-100 text-xs">
-            <div class="flex items-center gap-2 text-slate-600">
-                <span>Show per page : Show</span>
-                <form id="perPageFormPay" method="GET" class="inline-block">
-                    <?php if (!empty($filterCust)): ?><input type="hidden" name="customer" value="<?= htmlspecialchars($filterCust) ?>"><?php endif; ?>
-                    <?php if (!empty($filterPhone)): ?><input type="hidden" name="phone" value="<?= htmlspecialchars($filterPhone) ?>"><?php endif; ?>
-                    <?php if (!empty($filterStartDate)): ?><input type="hidden" name="start_date" value="<?= htmlspecialchars($filterStartDate) ?>"><?php endif; ?>
-                    <?php if (!empty($filterEndDate)): ?><input type="hidden" name="end_date" value="<?= htmlspecialchars($filterEndDate) ?>"><?php endif; ?>
-                    <?php if (!empty($filterUser)): ?><input type="hidden" name="user" value="<?= htmlspecialchars($filterUser) ?>"><?php endif; ?>
-                    <select name="per_page" onchange="document.getElementById('perPageFormPay').submit()" class="px-2 py-1 rounded-lg border border-slate-200 text-slate-700 font-bold focus:border-red-600 outline-none cursor-pointer">
-                        <option value="10" <?= $perPage == 10 ? 'selected' : '' ?>>10</option>
-                        <option value="25" <?= $perPage == 25 ? 'selected' : '' ?>>25</option>
-                        <option value="50" <?= $perPage == 50 ? 'selected' : '' ?>>50</option>
-                        <option value="100" <?= $perPage == 100 ? 'selected' : '' ?>>100</option>
-                    </select>
-                </form>
-                <span>entries</span>
-            </div>
+            <div class="text-slate-600">Records load in chunks of 80</div>
 
             <div class="flex items-center gap-2">
                 <span class="text-slate-600">Search:</span>
@@ -262,7 +247,7 @@ $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
                         <th class="py-3 px-3.5 text-center">Action</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="payment-list-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($payments) && empty($debtors)): ?>
                         <tr>
                             <td colspan="12" class="py-8 text-center text-slate-400 font-medium">No credit payments or outstanding debts found.</td>
@@ -345,46 +330,9 @@ $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
             </table>
         </div>
 
-        <!-- Footer / Pagination matching Image 4 -->
         <div class="p-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100 text-xs">
-            <div class="text-slate-500">
-                <?php 
-                $startItem = $totalRecords > 0 ? $offset + 1 : 0;
-                $endItem = min($offset + $perPage, $totalRecords);
-                ?>
-                Showing <?= $startItem ?> to <?= $endItem ?> of <?= $totalRecords ?> entries
-            </div>
-
-            <?php if ($totalPages > 1): ?>
-            <div class="inline-flex items-center gap-1">
-                <!-- Previous -->
-                <a href="?page=<?= max(1, $page - 1) ?>&per_page=<?= $perPage ?>&customer=<?= urlencode($filterCust) ?>&phone=<?= urlencode($filterPhone) ?>&start_date=<?= urlencode($filterStartDate) ?>&end_date=<?= urlencode($filterEndDate) ?>&user=<?= urlencode($filterUser) ?>&search=<?= urlencode($search) ?>" 
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 <?= $page <= 1 ? 'pointer-events-none opacity-50' : '' ?>">
-                    Previous
-                </a>
-
-                <?php for ($p = 1; $p <= min(5, $totalPages); $p++): ?>
-                    <a href="?page=<?= $p ?>&per_page=<?= $perPage ?>&customer=<?= urlencode($filterCust) ?>&phone=<?= urlencode($filterPhone) ?>&start_date=<?= urlencode($filterStartDate) ?>&end_date=<?= urlencode($filterEndDate) ?>&user=<?= urlencode($filterUser) ?>&search=<?= urlencode($search) ?>" 
-                       class="px-3 py-1.5 rounded-lg font-bold <?= $p === $page ? 'bg-[#16a34a] text-white shadow-xs' : 'bg-slate-500 text-white hover:bg-slate-600' ?>">
-                        <?= $p ?>
-                    </a>
-                <?php endfor; ?>
-
-                <?php if ($totalPages > 5): ?>
-                    <span class="px-2 text-slate-400 font-bold">...</span>
-                    <a href="?page=<?= $totalPages ?>&per_page=<?= $perPage ?>&customer=<?= urlencode($filterCust) ?>&phone=<?= urlencode($filterPhone) ?>&start_date=<?= urlencode($filterStartDate) ?>&end_date=<?= urlencode($filterEndDate) ?>&user=<?= urlencode($filterUser) ?>&search=<?= urlencode($search) ?>" 
-                       class="px-3 py-1.5 rounded-lg font-bold <?= $totalPages === $page ? 'bg-[#16a34a] text-white shadow-xs' : 'bg-slate-500 text-white hover:bg-slate-600' ?>">
-                        <?= $totalPages ?>
-                    </a>
-                <?php endif; ?>
-
-                <!-- Next -->
-                <a href="?page=<?= min($totalPages, $page + 1) ?>&per_page=<?= $perPage ?>&customer=<?= urlencode($filterCust) ?>&phone=<?= urlencode($filterPhone) ?>&start_date=<?= urlencode($filterStartDate) ?>&end_date=<?= urlencode($filterEndDate) ?>&user=<?= urlencode($filterUser) ?>&search=<?= urlencode($search) ?>" 
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 <?= $page >= $totalPages ? 'pointer-events-none opacity-50' : '' ?>">
-                    Next
-                </a>
-            </div>
-            <?php endif; ?>
+            <span id="payments-list-info" class="text-slate-500"></span>
+            <button type="button" id="payments-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more</button>
         </div>
     </div>
 </main>
@@ -465,7 +413,95 @@ $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
     </div>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+function escapePaymentValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function paymentDateDisplay(value) {
+    const dateTime = String(value || '');
+    if (!dateTime) return '';
+    const parts = dateTime.split(' ');
+    const dateParts = parts[0].split('-');
+    return dateParts.length === 3 ? `${dateParts[2]}-${dateParts[1]}-${dateParts[0]} ${parts[1] || '00:00'}` : dateTime;
+}
+
+function renderPaymentRow(payment) {
+    const row = document.createElement('tr');
+    if (payment.row_type === 'due') {
+        const balance = Number(payment.remaining_balance || payment.balance || 0);
+        row.className = 'bg-red-50/30 hover:bg-red-50/60 transition-colors';
+        row.innerHTML = `
+            <td class="py-3 px-3.5"><span class="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-black text-[10px] uppercase">DUE</span></td>
+            <td class="py-3 px-3.5 font-bold text-slate-800 uppercase">${escapePaymentValue(payment.customer_name || payment.name)}</td>
+            <td class="py-3 px-3.5 font-mono text-slate-600">${escapePaymentValue(payment.customer_phone || payment.phone || '-')}</td>
+            <td class="py-3 px-3.5 font-medium text-slate-700">$${balance.toFixed(2)}</td>
+            <td class="py-3 px-3.5 font-medium text-slate-400">$0.00</td>
+            <td class="py-3 px-3.5 font-bold text-slate-400">$0.00</td>
+            <td class="py-3 px-3.5 font-black text-[#c00000]">$${balance.toFixed(2)}</td>
+            <td class="py-3 px-3.5"><span class="px-2 py-0.5 rounded bg-red-100 text-red-700 font-bold text-[10px]">Unpaid / Dayn</span></td>
+            <td class="py-3 px-3.5 text-slate-600">${escapePaymentValue(payment.department || 'Boorama Branch')}</td>
+            <td class="py-3 px-3.5 text-slate-400 italic">Pending</td>
+            <td class="py-3 px-3.5 font-mono text-slate-400">—</td>
+            <td class="py-3 px-3.5 text-center"><div class="inline-flex items-center gap-1.5">
+                <a href="add_payment.php?customer_id=${Number(payment.id)}" class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors">Pay Now</a>
+                <a href="payment_receipt.php?customer_id=${Number(payment.id)}" class="px-2.5 py-1 rounded bg-[#c00000] hover:bg-red-700 text-white font-bold text-[11px] transition-colors">Invoice</a>
+                <button type="button" onclick="openDeleteModal('payments.php?clear_debt_id=${Number(payment.id)}')" class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-[11px] transition-colors cursor-pointer">Delete</button>
+            </div></td>`;
+        return row;
+    }
+
+    const remaining = Number(payment.remaining_balance || 0);
+    const id = Number(payment.id);
+    const displayId = `#${id + 349}`;
+    const dateDisplay = paymentDateDisplay(payment.paid_at);
+    row.className = 'hover:bg-slate-50/70 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-3.5 font-bold text-red-600 font-mono">${displayId}</td>
+        <td class="py-3 px-3.5 font-bold text-slate-800 uppercase">${escapePaymentValue(payment.customer_name || 'Customer')}</td>
+        <td class="py-3 px-3.5 font-mono text-slate-600">${escapePaymentValue(payment.customer_phone || '-')}</td>
+        <td class="py-3 px-3.5 font-medium text-slate-700">$${Number(payment.previous_balance || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5 font-medium text-slate-500">$${Number(payment.discount || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5 font-bold text-[#c00000]">$${Number(payment.amount || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5 font-bold ${remaining <= 0 ? 'text-emerald-600' : 'text-[#c00000]'}">$${remaining.toFixed(2)}</td>
+        <td class="py-3 px-3.5 text-slate-700">${escapePaymentValue(payment.payment_method || 'Cash')}</td>
+        <td class="py-3 px-3.5 text-slate-600">${escapePaymentValue(payment.department || 'Boorama Branch')}</td>
+        <td class="py-3 px-3.5 text-slate-600"><span class="inline-flex items-center gap-1 text-slate-700"><i data-lucide="user" class="w-3.5 h-3.5 text-cyan-600 inline"></i><span>${escapePaymentValue(payment.created_user || 'N/A')}</span></span></td>
+        <td class="py-3 px-3.5 font-mono text-slate-500">${escapePaymentValue(dateDisplay)}</td>
+        <td class="py-3 px-3.5 text-center"><div class="inline-flex items-center gap-1.5">
+            <a href="payment_receipt.php?id=${id}" class="px-2.5 py-1 rounded bg-[#c00000] hover:bg-red-700 text-white font-bold text-[11px] transition-colors">Invoice</a>
+            <button type="button" onclick="openDeleteModal('payments.php?delete_id=${id}')" class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-[11px] transition-colors cursor-pointer">Delete</button>
+        </div></td>`;
+    return row;
+}
+
+window.initLazyList({
+    endpoint: 'api/list_payments.php',
+    cacheNamespace: 'payments',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'payment-list-tbody',
+    infoId: 'payments-list-info',
+    buttonId: 'payments-load-more',
+    initialCount: <?= count($debtors) + count($payments) ?>,
+    total: <?= $totalPaymentListRecords ?>,
+    hasMore: <?= $totalPaymentListRecords > count($debtors) + count($payments) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'customer' => $filterCust,
+        'phone' => $filterPhone,
+        'start_date' => $filterStartDate,
+        'end_date' => $filterEndDate,
+        'user' => $filterUser,
+        'search' => $search,
+        'branch' => $currentBranch,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderPaymentRow,
+    onRows: () => window.lucide?.createIcons(),
+    onError: (error) => alert(`Could not load more payment records: ${error.message}`),
+});
+
 function openReceiptModal(p, dispId, dateStr) {
     document.getElementById('rec_number').innerText = dispId + ' (' + (p.invoice_number || 'RECEIPT') + ')';
     document.getElementById('rec_customer').innerText = p.customer_name || 'Customer';

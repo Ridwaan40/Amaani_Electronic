@@ -59,10 +59,8 @@ $filterPhone = trim($_GET['phone_number'] ?? '');
 $filterAddress = trim($_GET['address'] ?? '');
 $filterStatus = trim($_GET['balance_status'] ?? 'All Customers');
 $search = trim($_GET['search'] ?? '');
-$perPage = intval($_GET['per_page'] ?? 10);
-if ($perPage < 5) $perPage = 10;
-$page = max(1, intval($_GET['page'] ?? 1));
-$offset = ($page - 1) * $perPage;
+$perPage = 80;
+$offset = 0;
 
 $whereClauses = ["1=1"];
 $params = [];
@@ -97,8 +95,7 @@ $whereSql = implode(" AND ", $whereClauses);
 // Count total
 $countStmt = $pdo->prepare("SELECT COUNT(*) FROM customers WHERE {$whereSql}");
 $countStmt->execute($params);
-$totalRecords = $countStmt->fetchColumn();
-$totalPages = ceil($totalRecords / $perPage);
+$totalRecords = (int) $countStmt->fetchColumn();
 
 // Fetch page
 $sql = "SELECT customers.*, customers.current_balance AS balance FROM customers WHERE {$whereSql} ORDER BY id DESC LIMIT {$perPage} OFFSET {$offset}";
@@ -166,22 +163,7 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
     <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
         <!-- Controls: Show per page & Search -->
         <div class="p-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-100 text-xs">
-            <div class="flex items-center gap-2 text-slate-600">
-                <span>Show per page : Show</span>
-                <form id="perPageForm" method="GET" class="inline-block">
-                    <?php if (!empty($filterName)): ?><input type="hidden" name="customer_name" value="<?= htmlspecialchars($filterName) ?>"><?php endif; ?>
-                    <?php if (!empty($filterPhone)): ?><input type="hidden" name="phone_number" value="<?= htmlspecialchars($filterPhone) ?>"><?php endif; ?>
-                    <?php if (!empty($filterAddress)): ?><input type="hidden" name="address" value="<?= htmlspecialchars($filterAddress) ?>"><?php endif; ?>
-                    <?php if (!empty($filterStatus)): ?><input type="hidden" name="balance_status" value="<?= htmlspecialchars($filterStatus) ?>"><?php endif; ?>
-                    <select name="per_page" onchange="document.getElementById('perPageForm').submit()" class="px-2 py-1 rounded-lg border border-slate-200 text-slate-700 font-bold focus:border-red-600 outline-none cursor-pointer">
-                        <option value="10" <?= $perPage == 10 ? 'selected' : '' ?>>10</option>
-                        <option value="25" <?= $perPage == 25 ? 'selected' : '' ?>>25</option>
-                        <option value="50" <?= $perPage == 50 ? 'selected' : '' ?>>50</option>
-                        <option value="100" <?= $perPage == 100 ? 'selected' : '' ?>>100</option>
-                    </select>
-                </form>
-                <span>entries</span>
-            </div>
+            <span class="text-slate-500 font-medium">Records load in chunks of 80</span>
 
             <div class="flex items-center gap-2">
                 <span class="text-slate-600">Search:</span>
@@ -213,13 +195,13 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
                         <th class="py-3 px-3.5 text-center">Action</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="customers-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($customers)): ?>
                         <tr>
                             <td colspan="10" class="py-8 text-center text-slate-400 font-medium">No customers found matching the criteria.</td>
                         </tr>
                     <?php else: ?>
-                        <?php foreach ($customers as $c): 
+                        <?php foreach ($customers as $c):
                             $dispId = '#' . ($c['id'] + 500); // Visual ID format matching #532
                             $isDebt = floatval($c['balance']) > 0;
                             $userDisplay = !empty($c['created_user']) ? $c['created_user'] : 'N/A';
@@ -244,16 +226,19 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
                             <td class="py-3 px-3.5 font-mono text-slate-500"><?= $joinedDate ?></td>
                             <td class="py-3 px-3.5 text-center">
                                 <div class="inline-flex items-center gap-1.5">
-                                    <button type="button" 
-                                            onclick='openEditModal(<?= json_encode($c) ?>)'
+                                    <button type="button"
+                                            data-customer-action="edit"
+                                            data-customer="<?= htmlspecialchars(json_encode($c, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8') ?>"
                                             class="px-2.5 py-1 rounded bg-[#c00000] hover:bg-red-700 text-white font-bold text-[11px] transition-colors cursor-pointer">
                                         Edit
                                     </button>
-                                    <a href="customers.php?delete_id=<?= $c['id'] ?>" 
-                                       onclick="return confirm('Ma hubtaa inaad tirtirto macmiilkan: <?= htmlspecialchars(addslashes($c['name'])) ?>?');"
+                                    <button type="button"
+                                       data-customer-action="delete"
+                                       data-id="<?= (int) $c['id'] ?>"
+                                       data-name="<?= htmlspecialchars($c['name'], ENT_QUOTES, 'UTF-8') ?>"
                                        class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-[11px] transition-colors">
                                         Delete
-                                    </a>
+                                    </button>
                                 </div>
                             </td>
                         </tr>
@@ -263,46 +248,12 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
             </table>
         </div>
 
-        <!-- Footer / Pagination matching Image 3 -->
         <div class="p-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100 text-xs">
-            <div class="text-slate-500">
-                <?php 
-                $startItem = $totalRecords > 0 ? $offset + 1 : 0;
-                $endItem = min($offset + $perPage, $totalRecords);
-                ?>
-                Showing <?= $startItem ?> to <?= $endItem ?> of <?= $totalRecords ?> entries
-            </div>
-
-            <?php if ($totalPages > 1): ?>
-            <div class="inline-flex items-center gap-1">
-                <!-- Previous -->
-                <a href="?page=<?= max(1, $page - 1) ?>&per_page=<?= $perPage ?>&customer_name=<?= urlencode($filterName) ?>&phone_number=<?= urlencode($filterPhone) ?>&address=<?= urlencode($filterAddress) ?>&balance_status=<?= urlencode($filterStatus) ?>&search=<?= urlencode($search) ?>" 
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 <?= $page <= 1 ? 'pointer-events-none opacity-50' : '' ?>">
-                    Previous
-                </a>
-
-                <?php for ($p = 1; $p <= min(5, $totalPages); $p++): ?>
-                    <a href="?page=<?= $p ?>&per_page=<?= $perPage ?>&customer_name=<?= urlencode($filterName) ?>&phone_number=<?= urlencode($filterPhone) ?>&address=<?= urlencode($filterAddress) ?>&balance_status=<?= urlencode($filterStatus) ?>&search=<?= urlencode($search) ?>" 
-                       class="px-3 py-1.5 rounded-lg font-bold <?= $p === $page ? 'bg-[#16a34a] text-white shadow-xs' : 'bg-slate-500 text-white hover:bg-slate-600' ?>">
-                        <?= $p ?>
-                    </a>
-                <?php endfor; ?>
-
-                <?php if ($totalPages > 5): ?>
-                    <span class="px-2 text-slate-400 font-bold">...</span>
-                    <a href="?page=<?= $totalPages ?>&per_page=<?= $perPage ?>&customer_name=<?= urlencode($filterName) ?>&phone_number=<?= urlencode($filterPhone) ?>&address=<?= urlencode($filterAddress) ?>&balance_status=<?= urlencode($filterStatus) ?>&search=<?= urlencode($search) ?>" 
-                       class="px-3 py-1.5 rounded-lg font-bold <?= $totalPages === $page ? 'bg-[#16a34a] text-white shadow-xs' : 'bg-slate-500 text-white hover:bg-slate-600' ?>">
-                        <?= $totalPages ?>
-                    </a>
-                <?php endif; ?>
-
-                <!-- Next -->
-                <a href="?page=<?= min($totalPages, $page + 1) ?>&per_page=<?= $perPage ?>&customer_name=<?= urlencode($filterName) ?>&phone_number=<?= urlencode($filterPhone) ?>&address=<?= urlencode($filterAddress) ?>&balance_status=<?= urlencode($filterStatus) ?>&search=<?= urlencode($search) ?>" 
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 <?= $page >= $totalPages ? 'pointer-events-none opacity-50' : '' ?>">
-                    Next
-                </a>
-            </div>
-            <?php endif; ?>
+            <span id="customers-list-info" class="text-slate-500" aria-live="polite"></span>
+            <button id="customers-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-red-600 text-white font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -314,7 +265,7 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
             <h3 class="text-sm font-black text-red-600 uppercase tracking-tight">Edit Customer Details</h3>
             <button type="button" onclick="closeEditModal()" class="text-slate-400 hover:text-slate-700 text-lg font-black cursor-pointer">×</button>
         </div>
-        <form method="POST" class="space-y-4 text-xs">
+        <form method="POST" id="edit-customer-form" class="space-y-4 text-xs">
             <input type="hidden" name="update_customer" value="1">
             <input type="hidden" name="customer_id" id="edit_customer_id" value="">
 
@@ -352,6 +303,7 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
     </div>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 function openEditModal(c) {
     document.getElementById('edit_customer_id').value = c.id;
@@ -366,6 +318,83 @@ function openEditModal(c) {
 function closeEditModal() {
     document.getElementById('editCustomerModal').classList.add('hidden');
 }
+
+function escapeCustomerValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderCustomerRow(customer) {
+    const balance = Number(customer.balance || customer.current_balance || 0);
+    const data = Object.assign({}, customer, { balance });
+    const joinedDate = String(customer.joined_at || (customer.created_at || '').slice(0, 10) || '<?= date('Y-m-d') ?>');
+    const editPayload = escapeCustomerValue(JSON.stringify(data));
+    const customerCode = String(customer.code || `MC-${String(customer.id).padStart(3, '0')}`);
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/70 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-3.5 font-bold text-red-600 font-mono">#${Number(customer.id) + 500}</td>
+        <td class="py-3 px-3.5 font-bold text-slate-800 uppercase">${escapeCustomerValue(customer.name)}</td>
+        <td class="py-3 px-3.5 font-mono text-slate-600">${escapeCustomerValue(customer.phone || '-')}</td>
+        <td class="py-3 px-3.5 text-slate-600">${escapeCustomerValue(customer.address || 'Boorama')}</td>
+        <td class="py-3 px-3.5 font-mono text-slate-500 font-medium">${escapeCustomerValue(customerCode)}</td>
+        <td class="py-3 px-3.5 font-bold ${balance > 0 ? 'text-[#c00000]' : 'text-emerald-600'}">$${balance.toFixed(2)}</td>
+        <td class="py-3 px-3.5 text-slate-500 max-w-[120px] truncate">${escapeCustomerValue(customer.description || '-')}</td>
+        <td class="py-3 px-3.5 text-slate-600">${escapeCustomerValue(customer.created_user || 'N/A')}</td>
+        <td class="py-3 px-3.5 font-mono text-slate-500">${escapeCustomerValue(joinedDate)}</td>
+        <td class="py-3 px-3.5 text-center">
+            <div class="inline-flex items-center gap-1.5">
+                <button type="button" data-customer-action="edit" data-customer="${editPayload}" class="px-2.5 py-1 rounded bg-[#c00000] hover:bg-red-700 text-white font-bold text-[11px]">Edit</button>
+                <button type="button" data-customer-action="delete" data-id="${Number(customer.id)}" data-name="${escapeCustomerValue(customer.name)}" class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-[11px]">Delete</button>
+            </div>
+        </td>`;
+    return row;
+}
+
+function clearCustomerListCache() {
+    window.clearLazyListCache('customers');
+}
+
+function confirmDeleteCustomer(id, name) {
+    if (confirm(`Ma hubtaa inaad tirtirto macmiilkan: ${name}?`)) {
+        clearCustomerListCache();
+        window.location.href = `customers.php?delete_id=${encodeURIComponent(id)}`;
+    }
+}
+
+document.getElementById('customers-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-customer-action]');
+    if (!button) return;
+    if (button.dataset.customerAction === 'edit') {
+        openEditModal(JSON.parse(button.dataset.customer));
+    } else {
+        confirmDeleteCustomer(Number(button.dataset.id), button.dataset.name);
+    }
+});
+
+document.getElementById('edit-customer-form')?.addEventListener('submit', clearCustomerListCache);
+
+window.initLazyList({
+    endpoint: 'api/list_customers.php',
+    cacheNamespace: 'customers',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'customers-tbody',
+    infoId: 'customers-list-info',
+    buttonId: 'customers-load-more',
+    initialCount: <?= count($customers) ?>,
+    total: <?= $totalRecords ?>,
+    hasMore: <?= $totalRecords > count($customers) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'customer_name' => $filterName,
+        'phone_number' => $filterPhone,
+        'address' => $filterAddress,
+        'balance_status' => $filterStatus,
+        'search' => $search,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderCustomerRow,
+    onError: (error) => alert(`Could not load more customers: ${error.message}`),
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

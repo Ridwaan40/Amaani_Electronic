@@ -137,7 +137,7 @@
 
         const reset = (params) => {
             requestVersion += 1;
-            baseParams.clear();
+            Array.from(baseParams.keys()).forEach((key) => baseParams.delete(key));
             new URLSearchParams(params || {}).forEach((value, key) => baseParams.set(key, value));
             tbody.replaceChildren();
             offset = 0;

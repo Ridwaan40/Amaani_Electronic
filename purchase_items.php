@@ -16,8 +16,6 @@ $productQ = isset($_GET['product']) && is_string($_GET['product']) ? trim($_GET[
 $supplierQ = isset($_GET['supplier']) && is_string($_GET['supplier']) ? trim($_GET['supplier']) : 'All';
 $startDate = isset($_GET['start_date']) && is_string($_GET['start_date']) ? trim($_GET['start_date']) : '';
 $endDate = isset($_GET['end_date']) && is_string($_GET['end_date']) ? trim($_GET['end_date']) : '';
-$requestedLimit = filter_var($_GET['limit'] ?? 10, FILTER_VALIDATE_INT);
-$limit = in_array($requestedLimit, [10, 25, 50], true) ? $requestedLimit : 10;
 $filterError = '';
 
 $isValidDate = static function (string $date): bool {
@@ -73,7 +71,7 @@ if ($filterError === '') {
             . "WHERE pu.branch_id = ? AND pu.status = 'received' "
             . "AND (? = '' OR p.name LIKE ?) AND (? = 0 OR s.id = ?) "
             . "AND (? = '' OR pu.purchase_date >= ?) AND (? = '' OR pu.purchase_date <= ?) "
-            . "ORDER BY pi.id DESC LIMIT $limit"
+            . 'ORDER BY pi.id DESC LIMIT 80'
         );
         $productPattern = '%' . $productQ . '%';
         $startDateParam = $startDate;
@@ -123,6 +121,7 @@ if ($filterError === '') {
         $totalItems = 0;
         $filterError = 'Purchase records could not be loaded. Please reload or contact an administrator.';
     }
+    $hasMoreItems = $totalItems > count($items);
 }
 
 require_once __DIR__ . '/includes/header.php';
@@ -219,15 +218,7 @@ require_once __DIR__ . '/includes/sidebar.php';
         </div>
 
         <div class="p-3 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-xs">
-            <div class="flex items-center gap-2">
-                <span class="text-slate-600 font-bold">Show per page : Show</span>
-                <select onchange="location.href='purchase_items.php?limit=' + this.value" class="bg-white border border-slate-200 rounded-lg px-2 py-1 font-bold text-slate-700 outline-none">
-                    <option value="10" <?= $limit == 10 ? 'selected' : '' ?>>10</option>
-                    <option value="25" <?= $limit == 25 ? 'selected' : '' ?>>25</option>
-                    <option value="50" <?= $limit == 50 ? 'selected' : '' ?>>50</option>
-                </select>
-                <span class="text-slate-600">entries</span>
-            </div>
+            <span class="text-slate-600 font-medium">Records load in chunks of 80</span>
         </div>
 
         <div class="overflow-x-auto">
@@ -247,7 +238,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <th class="py-3 px-3 text-center">ACTION</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="purchase-items-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($items)): ?>
                     <tr>
                         <td colspan="11" class="py-12 text-center text-slate-400 font-medium">
@@ -317,14 +308,72 @@ require_once __DIR__ . '/includes/sidebar.php';
         </div>
 
         <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500 font-medium">
-            <span>Showing <?= count($items) ?> of <?= $totalItems ?> entries</span>
-            <div class="flex items-center gap-1">
-                <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-bold text-slate-500" disabled>Previous</button>
-                <span class="w-7 h-7 rounded-lg bg-red-600 text-white flex items-center justify-center font-bold">1</span>
-                <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-bold text-slate-500" disabled>Next</button>
-            </div>
+            <span id="purchase-items-list-info" aria-live="polite"></span>
+            <button id="purchase-items-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
+
+<script src="includes/lazy_list.js?v=2"></script>
+<script>
+const escapePurchaseItem = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+})[character]);
+
+const renderPurchaseItem = (item) => {
+    const remaining = Number(item.remaining_qty || 0);
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50 transition-colors';
+    const returnAction = <?= $canCreateReturn ? 'true' : 'false' ?>
+        ? (remaining <= 0
+            ? '<span class="text-slate-400 font-bold">Fully Returned</span>'
+            : `<a href="create_purchase_return.php?purchase_id=${Number(item.purchase_id)}&product=${encodeURIComponent(item.product_name)}&supplier=${encodeURIComponent(item.supplier || '')}&cost=${encodeURIComponent(String(item.last_price))}"
+                class="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] shadow-xs">
+                <span>Return</span>
+            </a>`)
+        : '<span class="text-slate-400">—</span>';
+    row.innerHTML = `
+        <td class="py-3 px-3 font-mono font-black text-red-600">#${Number(item.id)}</td>
+        <td class="py-3 px-3 font-bold text-slate-900">${escapePurchaseItem(item.product_name)}</td>
+        <td class="py-3 px-3 text-center"><span class="px-2.5 py-1 rounded-full text-xs font-mono font-black bg-slate-100 text-slate-800">${Number(item.qty).toFixed(3)}</span></td>
+        <td class="py-3 px-3 text-right font-mono font-bold text-slate-800">$${Number(item.last_price).toFixed(2)}</td>
+        <td class="py-3 px-3 text-right font-mono text-slate-400">$${Number(item.add_cost).toFixed(2)}</td>
+        <td class="py-3 px-3 text-right font-mono font-black text-red-600">$${Number(item.total_cost).toFixed(2)}</td>
+        <td class="py-3 px-3 text-center font-mono">
+            <span class="text-slate-600">${Number(item.returned_qty).toFixed(3)}</span>
+            <span class="text-slate-400"> / </span>
+            <span class="${remaining > 0 ? 'text-emerald-700 font-bold' : 'text-slate-400'}">${remaining.toFixed(3)}</span>
+        </td>
+        <td class="py-3 px-3 font-medium text-slate-700">${escapePurchaseItem(item.supplier || 'INVENTORY STORE')}</td>
+        <td class="py-3 px-3 text-center text-slate-600">${escapePurchaseItem(item.created_user)}</td>
+        <td class="py-3 px-3 text-center font-mono text-slate-500 text-[11px]">${escapePurchaseItem(item.purchased_date)}</td>
+        <td class="py-3 px-3 text-center">${returnAction}</td>`;
+    return row;
+};
+
+window.initLazyList({
+    endpoint: 'api/list_purchase_items.php',
+    cacheNamespace: 'purchase_items',
+    userId: <?= (int) $currentUser['id'] ?>,
+    tbodyId: 'purchase-items-tbody',
+    infoId: 'purchase-items-list-info',
+    buttonId: 'purchase-items-load-more',
+    initialCount: <?= count($items) ?>,
+    total: <?= $totalItems ?>,
+    hasMore: <?= $hasMoreItems ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'branch' => (string) $currentUser['branch'],
+        'product' => $productQ,
+        'supplier' => $supplierQ,
+        'start_date' => $startDate,
+        'end_date' => $endDate,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
+    renderRow: renderPurchaseItem,
+    onError: (error) => alert(`Could not load more purchased items: ${error.message}`),
+});
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

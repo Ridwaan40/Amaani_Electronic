@@ -352,6 +352,7 @@ $availableCash = (float) $cashBalanceStmt->fetchColumn();
     </div>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 const suppliersList = <?= json_encode($suppliers, JSON_UNESCAPED_UNICODE) ?>;
 const availableCash = <?= json_encode($availableCash) ?>;
@@ -436,6 +437,13 @@ document.addEventListener('click', (e) => {
     }
 });
 
+document.querySelectorAll('form[method="POST"]').forEach((form) => {
+    form.addEventListener('submit', () => {
+        window.clearLazyListCache('liabilities');
+        window.clearLazyListCache('suppliers');
+    });
+});
+
 if (preselectId > 0) {
     selectSupplier(preselectId);
 }
@@ -465,6 +473,8 @@ function saveQuickSupplier() {
         .then(r => r.json())
         .then(res => {
             if (res.success && res.supplier) {
+                window.clearLazyListCache('suppliers');
+                window.clearLazyListCache('liabilities');
                 suppliersList.push(res.supplier);
                 selectSupplier(res.supplier.id);
                 closeQuickSupplierModal();

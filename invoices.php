@@ -835,7 +835,7 @@ foreach ($items as $it) {
 }
 </style>
 
-<script src="includes/lazy_list.js"></script>
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 // Transaction registry passed from PHP
 const transMap = <?= json_encode($transMap, JSON_UNESCAPED_UNICODE) ?>;
@@ -1173,6 +1173,12 @@ function submitEditSaleForm(e) {
     .then(res => {
         if (res.success) {
             window.clearLazyListCache('invoices');
+            window.clearLazyListCache('dashboard_recent_sales');
+            window.clearLazyListCache('customer_balance_report');
+            window.clearLazyListCache('customer_history_invoices');
+            window.clearLazyListCache('inventory');
+            window.clearLazyListCache('low_inventory');
+            window.clearLazyListCache('customers');
             closeEditSaleModal();
             location.reload();
         } else {
@@ -1198,6 +1204,12 @@ function returnSaleItemRow(id, name, qty) {
     .then(res => {
         if (res.success) {
             window.clearLazyListCache('invoices');
+            window.clearLazyListCache('dashboard_recent_sales');
+            window.clearLazyListCache('customer_balance_report');
+            window.clearLazyListCache('customer_history_invoices');
+            window.clearLazyListCache('inventory');
+            window.clearLazyListCache('low_inventory');
+            window.clearLazyListCache('customers');
             // Remove row from DOM immediately — no page reload needed
             const row = document.getElementById('sale-row-' + id);
             if (row) {
@@ -1235,6 +1247,12 @@ function deleteSaleItemRow(id, name) {
     .then(res => {
         if (res.success) {
             window.clearLazyListCache('invoices');
+            window.clearLazyListCache('dashboard_recent_sales');
+            window.clearLazyListCache('customer_balance_report');
+            window.clearLazyListCache('customer_history_invoices');
+            window.clearLazyListCache('inventory');
+            window.clearLazyListCache('low_inventory');
+            window.clearLazyListCache('customers');
             location.reload();
         } else {
             alert('Error deleting item: ' + (res.error || 'Failed to delete.'));

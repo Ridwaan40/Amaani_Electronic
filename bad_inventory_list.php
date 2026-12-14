@@ -35,7 +35,8 @@ if (!$isGlobalView) {
 ErpAuth::requirePermission($db, 'inventory.view', $branchId);
 
 $search = isset($_GET['q']) && is_string($_GET['q']) ? trim($_GET['q']) : '';
-$writeOffSql = 'SELECT sa.adjustment_no, sa.adjustment_date, sa.reason AS adjustment_reason, '
+$writeOffSql = 'SELECT sa.id AS adjustment_id, sai.id AS adjustment_item_id, '
+    . 'sa.adjustment_no, sa.adjustment_date, sa.reason AS adjustment_reason, '
     . 'sai.reason AS item_reason, p.name AS product_name, p.sku, u.code AS unit_code, '
     . 'b.name AS branch_name, w.name AS warehouse_name, sm.qty_change, sm.unit_cost, '
     . 'ABS(sm.qty_change) * sm.unit_cost AS writeoff_value, creator.full_name AS created_by_name '
@@ -73,21 +74,31 @@ if ($search !== '') {
     );
 }
 
-$writeOffSql .= ' ORDER BY sa.adjustment_date DESC, sa.id DESC, sai.id DESC';
-$writeOffStatement = $db->prepare($writeOffSql);
+$summaryStatement = $db->prepare(
+    'SELECT COUNT(*) AS total_rows, '
+    . 'COALESCE(SUM(ABS(qty_change)), 0) AS total_units, '
+    . 'COALESCE(SUM(writeoff_value), 0) AS total_value '
+    . 'FROM (' . $writeOffSql . ') writeoff_items'
+);
+if ($writeOffParams !== []) {
+    $summaryStatement->bind_param($writeOffTypes, ...$writeOffParams);
+}
+$summaryStatement->execute();
+$summary = $summaryStatement->get_result()->fetch_assoc();
+$summaryStatement->close();
+$totalRows = (int) ($summary['total_rows'] ?? 0);
+$totalWrittenOffUnits = (float) ($summary['total_units'] ?? 0);
+$totalWriteOffValue = (float) ($summary['total_value'] ?? 0);
+
+$writeOffStatement = $db->prepare(
+    $writeOffSql . ' ORDER BY adjustment_date DESC, adjustment_id DESC, adjustment_item_id DESC LIMIT 80'
+);
 if ($writeOffParams !== []) {
     $writeOffStatement->bind_param($writeOffTypes, ...$writeOffParams);
 }
 $writeOffStatement->execute();
 $writeOffItems = $writeOffStatement->get_result()->fetch_all(MYSQLI_ASSOC);
 $writeOffStatement->close();
-
-$totalWrittenOffUnits = 0.0;
-$totalWriteOffValue = 0.0;
-foreach ($writeOffItems as $item) {
-    $totalWrittenOffUnits += abs((float) $item['qty_change']);
-    $totalWriteOffValue += (float) $item['writeoff_value'];
-}
 
 require_once __DIR__ . '/includes/header.php';
 $currentBranch = $isGlobalView ? 'All Branches' : $selectedBranchName;
@@ -142,7 +153,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                 </p>
             </div>
             <div class="text-xs font-semibold text-slate-600">
-                <?= count($writeOffItems) ?> product line(s)
+                <?= $totalRows ?> product line(s)
                 <span class="mx-1 text-slate-300">|</span>
                 <?= number_format($totalWrittenOffUnits, 3) ?> units
                 <span class="mx-1 text-slate-300">|</span>
@@ -167,14 +178,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <th class="py-3 px-3">Recorded By</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
-                    <?php if ($writeOffItems === []): ?>
-                    <tr>
-                        <td colspan="<?= $isGlobalView ? 12 : 11 ?>" class="py-10 text-center text-slate-400 font-medium">
-                            No posted write-off products found for this branch and search.
-                        </td>
-                    </tr>
-                    <?php else: ?>
+                <tbody id="bad-inventory-tbody" class="divide-y divide-slate-100">
                     <?php foreach ($writeOffItems as $index => $item): ?>
                     <tr class="hover:bg-slate-50 transition-colors">
                         <td class="py-3 px-3 font-mono text-slate-500"><?= $index + 1 ?></td>
@@ -193,11 +197,60 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <td class="py-3 px-3 text-slate-600"><?= htmlspecialchars($item['created_by_name'] ?? 'N/A') ?></td>
                     </tr>
                     <?php endforeach; ?>
-                    <?php endif; ?>
                 </tbody>
             </table>
         </div>
+        <div class="p-4 border-t border-slate-100 flex items-center justify-between gap-3 text-xs text-slate-500 font-medium">
+            <span id="bad-inventory-list-info" aria-live="polite"></span>
+            <button id="bad-inventory-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-red-600 text-white font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
+        </div>
     </section>
 </main>
+
+<script src="includes/lazy_list.js?v=2"></script>
+<script>
+function escapeBadInventoryValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderBadInventoryItem(item) {
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-3 font-mono text-slate-500">${Number(item.row_number)}</td>
+        <?php if ($isGlobalView): ?><td class="py-3 px-3 font-semibold text-slate-600">${escapeBadInventoryValue(item.branch_name)}</td><?php endif; ?>
+        <td class="py-3 px-3 text-slate-600">${escapeBadInventoryValue(item.adjustment_date)}</td>
+        <td class="py-3 px-3 font-mono font-semibold text-slate-700">${escapeBadInventoryValue(item.adjustment_no)}</td>
+        <td class="py-3 px-3 font-bold text-slate-900">${escapeBadInventoryValue(item.product_name)}</td>
+        <td class="py-3 px-3 font-mono text-slate-600">${escapeBadInventoryValue(item.sku)}</td>
+        <td class="py-3 px-3 text-slate-600">${escapeBadInventoryValue(item.warehouse_name)}</td>
+        <td class="py-3 px-3 text-center font-mono font-bold text-red-600">${Math.abs(Number(item.qty_change || 0)).toFixed(3)} ${escapeBadInventoryValue(item.unit_code || '')}</td>
+        <td class="py-3 px-3 text-right font-mono text-slate-600">${Number(item.unit_cost || 0).toFixed(4)}</td>
+        <td class="py-3 px-3 text-right font-mono font-bold text-slate-800">${Number(item.writeoff_value || 0).toFixed(2)}</td>
+        <td class="py-3 px-3 text-slate-600">${escapeBadInventoryValue(item.item_reason || item.adjustment_reason)}</td>
+        <td class="py-3 px-3 text-slate-600">${escapeBadInventoryValue(item.created_by_name || 'N/A')}</td>`;
+    return row;
+}
+
+window.initLazyList({
+    endpoint: 'api/list_bad_inventory.php',
+    cacheNamespace: 'bad_inventory',
+    userId: <?= (int) $currentUser['id'] ?>,
+    tbodyId: 'bad-inventory-tbody',
+    infoId: 'bad-inventory-list-info',
+    buttonId: 'bad-inventory-load-more',
+    initialCount: <?= count($writeOffItems) ?>,
+    total: <?= $totalRows ?>,
+    hasMore: <?= $totalRows > count($writeOffItems) ? 'true' : 'false' ?>,
+    params: <?= json_encode(['branch' => $currentBranch, 'q' => $search], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderBadInventoryItem,
+    onError: (error) => alert(`Could not load more write-off records: ${error.message}`),
+});
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

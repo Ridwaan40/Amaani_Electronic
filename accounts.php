@@ -553,27 +553,30 @@ if ($typeFilter !== '') {
     $accountWhere[] = 'fa.account_type = ?';
     $accountParams[] = $typeFilter;
 }
+$accountFromSql = 'FROM financial_accounts fa LEFT JOIN branches b ON b.id = fa.branch_id '
+    . 'JOIN payment_methods pm ON pm.id = fa.payment_method_id '
+    . 'JOIN gl_accounts ga ON ga.id = fa.gl_account_id';
+$accountWhereSql = $accountWhere ? ' WHERE ' . implode(' AND ', $accountWhere) : '';
 $accountSql = 'SELECT fa.id, fa.branch_id, fa.payment_method_id, fa.account_type, fa.name, fa.bank_name, '
     . 'fa.account_no, fa.account_name, fa.merchant_no, fa.gl_account_id, fa.opening_balance, fa.current_balance, '
     . 'fa.is_main, fa.status, b.name AS branch_name, pm.name AS payment_method_name, '
     . 'ga.code AS gl_code, ga.name AS gl_name '
-    . 'FROM financial_accounts fa LEFT JOIN branches b ON b.id = fa.branch_id '
-    . 'JOIN payment_methods pm ON pm.id = fa.payment_method_id '
-    . 'JOIN gl_accounts ga ON ga.id = fa.gl_account_id';
-if ($accountWhere) {
-    $accountSql .= ' WHERE ' . implode(' AND ', $accountWhere);
-}
-$accountSql .= ' ORDER BY (fa.branch_id IS NULL) DESC, b.name, fa.account_type, fa.name, fa.id';
+    . $accountFromSql . $accountWhereSql
+    . ' ORDER BY (fa.branch_id IS NULL) DESC, b.name, fa.account_type, fa.name, fa.id LIMIT 80';
 $accountStatement = $db->prepare($accountSql);
 $accountStatement->execute($accountParams);
 $accounts = $accountStatement->get_result()->fetch_all(MYSQLI_ASSOC);
 $accountStatement->close();
 
-$accountCount = count($accounts);
-$accountBalanceTotal = array_sum(array_map(
-    static fn(array $account): float => (float) $account['current_balance'],
-    $accounts
-));
+$accountSummaryStatement = $db->prepare(
+    'SELECT COUNT(*) AS account_count, COALESCE(SUM(fa.current_balance), 0) AS balance_total '
+    . $accountFromSql . $accountWhereSql
+);
+$accountSummaryStatement->execute($accountParams);
+$accountSummary = $accountSummaryStatement->get_result()->fetch_assoc();
+$accountSummaryStatement->close();
+$accountCount = (int) $accountSummary['account_count'];
+$accountBalanceTotal = (float) $accountSummary['balance_total'];
 $formBranchId = $selectedBranchId > 0 ? $selectedBranchId : $defaultBranchId;
 if ($isSuperAdmin && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['branch_id']) && is_string($_POST['branch_id'])) {
     $formBranchId = $_POST['branch_id'] === '' ? 0 : (int) $_POST['branch_id'];
@@ -793,7 +796,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <th class="py-3 px-4 text-center">Actions</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="financial-accounts-tbody" class="divide-y divide-slate-100">
                     <?php if (!$accounts): ?>
                     <tr><td colspan="8" class="py-10 text-center text-slate-400 font-medium">No financial accounts found.</td></tr>
                     <?php else: foreach ($accounts as $account): ?>
@@ -841,10 +844,79 @@ require_once __DIR__ . '/includes/sidebar.php';
                 </tbody>
             </table>
         </div>
+        <div class="p-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+            <span id="financial-accounts-list-info" class="text-slate-500 font-medium"></span>
+            <button type="button" id="financial-accounts-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more</button>
+        </div>
     </div>
 </main>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+function escapeFinancialAccountValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderFinancialAccountRow(account) {
+    const branchId = account.branch_id == null ? 0 : Number(account.branch_id);
+    const rowCanManage = branchId === 0
+        ? <?= $isSuperAdmin ? 'true' : 'false' ?>
+        : <?= $allBranches ? 'true' : 'false' ?> || branchId === <?= $selectedBranchId ?>;
+    const accountType = String(account.account_type || '');
+    const accountDetails = `${account.bank_name || accountType}${account.account_no ? ` · ${account.account_no}` : ''}${Number(account.is_main) === 1 ? ' · Main' : ''}`;
+    let actions = '<span class="text-slate-400">—</span>';
+    if (rowCanManage && (<?= $canEdit ? 'true' : 'false' ?> || <?= $canDelete ? 'true' : 'false' ?>)) {
+        const parts = [];
+        if (<?= $canEdit ? 'true' : 'false' ?>) {
+            parts.push(`<a href="accounts.php?branch=<?= urlencode($currentBranch) ?>&type=<?= urlencode($typeFilter) ?>&edit=${Number(account.id)}" class="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 font-bold hover:bg-blue-100">Edit</a>`);
+        }
+        if (<?= $canDelete ? 'true' : 'false' ?>) {
+            parts.push(`<form method="POST" action="accounts.php?branch=<?= urlencode($currentBranch) ?>&type=<?= urlencode($typeFilter) ?>" onsubmit="return confirm('Delete this financial account? Accounts with financial history cannot be deleted.');"><input type="hidden" name="csrf_token" value="<?= accountPageEscape($csrfToken) ?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="account_id" value="${Number(account.id)}"><button type="submit" class="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 font-bold hover:bg-red-100">Delete</button></form>`);
+        }
+        actions = `<div class="inline-flex items-center gap-2">${parts.join('')}</div>`;
+    }
+
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/80';
+    row.innerHTML = `
+        <td class="py-3 px-4"><span class="block font-bold text-slate-900">${escapeFinancialAccountValue(account.name)}</span><span class="block text-[10px] text-slate-500">${escapeFinancialAccountValue(accountDetails)}</span></td>
+        <td class="py-3 px-4">${escapeFinancialAccountValue(accountType.replace(/_/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()))}</td>
+        <td class="py-3 px-4">${escapeFinancialAccountValue(account.payment_method_name)}</td>
+        <td class="py-3 px-4">${escapeFinancialAccountValue(account.branch_name || 'Company-wide')}</td>
+        <td class="py-3 px-4">${escapeFinancialAccountValue(`${account.gl_code} · ${account.gl_name}`)}</td>
+        <td class="py-3 px-4 text-right font-mono font-bold">$${Number(account.current_balance || 0).toFixed(2)}</td>
+        <td class="py-3 px-4">${escapeFinancialAccountValue(String(account.status || '').charAt(0).toUpperCase() + String(account.status || '').slice(1))}</td>
+        <td class="py-3 px-4 text-center">${actions}</td>`;
+    return row;
+}
+
+document.querySelectorAll('form[method="POST"]').forEach((form) => {
+    form.addEventListener('submit', () => {
+        window.clearLazyListCache('financial_accounts');
+        window.clearLazyListCache('bank_statements');
+    });
+});
+
+window.initLazyList({
+    endpoint: 'api/list_financial_accounts.php',
+    cacheNamespace: 'financial_accounts',
+    userId: <?= (int) $userId ?>,
+    tbodyId: 'financial-accounts-tbody',
+    infoId: 'financial-accounts-list-info',
+    buttonId: 'financial-accounts-load-more',
+    initialCount: <?= count($accounts) ?>,
+    total: <?= $accountCount ?>,
+    hasMore: <?= $accountCount > count($accounts) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'branch' => $currentBranch,
+        'type' => $typeFilter,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderFinancialAccountRow,
+    onError: (error) => alert(`Could not load more financial accounts: ${error.message}`),
+});
+
 function filterAccountOptions() {
     const accountType = document.querySelector('[name="account_type"]');
     if (!accountType) return;

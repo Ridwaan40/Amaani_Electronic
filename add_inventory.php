@@ -563,6 +563,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 <!-- SheetJS — real Excel/CSV parser (CDN) -->
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
 let queuedProducts = [];
 let parsedExcelRows = [];
@@ -696,6 +697,8 @@ function renderQueueTable() {
 function submitBulkQueue(e) {
     if (!queuedProducts.length) { e.preventDefault(); alert('Queue waa madhan. Alaab ku dar.'); return false; }
     document.getElementById('queued-products-json').value = JSON.stringify(queuedProducts);
+    window.clearLazyListCache('inventory');
+    window.clearLazyListCache('low_inventory');
     return true;
 }
 

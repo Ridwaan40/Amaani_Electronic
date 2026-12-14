@@ -703,6 +703,7 @@ require_once __DIR__ . '/includes/sidebar.php';
 }
 </style>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/select2@4.0.13/dist/js/select2.min.js"></script>
 <script>
@@ -863,6 +864,7 @@ async function saveCustomer(event) {
             select.dispatchEvent(new Event('change', { bubbles: true }));
         }
         closeCustomerModal();
+        window.clearLazyListCache('customers');
         if (typeof showToast === 'function') {
             showToast('Customer Created', `${customer.name} is ready for this sale.`, 'success');
         }
@@ -1211,6 +1213,12 @@ function executeSale(autoPrint = false) {
         lucide.createIcons();
 
         if (data.success) {
+            window.clearLazyListCache('dashboard_recent_sales');
+            window.clearLazyListCache('customer_balance_report');
+            window.clearLazyListCache('customer_history_invoices');
+            window.clearLazyListCache('inventory');
+            window.clearLazyListCache('low_inventory');
+            window.clearLazyListCache('customers');
             // Decrement UI product card stock in real-time
             savedCartCopy.forEach(item => {
                 const card = document.querySelector(`.product-card[data-id="${item.id}"]`);

@@ -115,10 +115,6 @@ $filterTerm      = trim($_GET['term'] ?? '');
 $filterStartDate = trim($_GET['start_date'] ?? '');
 $filterEndDate   = trim($_GET['end_date'] ?? '');
 $search          = trim($_GET['search'] ?? '');
-$perPage         = intval($_GET['per_page'] ?? 10);
-if ($perPage < 5) $perPage = 10;
-$page            = max(1, intval($_GET['page'] ?? 1));
-
 $where  = ["1=1"];
 $params = [];
 
@@ -153,11 +149,9 @@ $whereSql = implode(' AND ', $where);
 $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM liabilities WHERE $whereSql");
 $cntStmt->execute($params);
 $totalRecords = intval($cntStmt->fetchColumn());
-$totalPages   = max(1, (int) ceil($totalRecords / $perPage));
-if ($page > $totalPages) $page = $totalPages;
-$offset = ($page - 1) * $perPage;
+$offset = 0;
 
-$dataStmt = $pdo->prepare("SELECT * FROM liabilities WHERE $whereSql ORDER BY payment_date DESC, id DESC LIMIT $perPage OFFSET $offset");
+$dataStmt = $pdo->prepare("SELECT * FROM liabilities WHERE $whereSql ORDER BY payment_date DESC, id DESC LIMIT 80");
 $dataStmt->execute($params);
 $rows = $dataStmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -244,7 +238,6 @@ $totalSupplierDebt = array_sum(array_column($debtSuppliers, 'balance'));
     <!-- Filter Bar (Matching Screenshot 2) -->
     <form method="GET" action="liabilities.php" class="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4">
         <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
-        <input type="hidden" name="per_page" value="<?= $perPage ?>">
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
             <div>
                 <label class="block text-[11px] font-bold text-slate-700 mb-1">Supplier</label>
@@ -294,29 +287,16 @@ $totalSupplierDebt = array_sum(array_column($debtSuppliers, 'balance'));
 
     <!-- Liabilities Table Card (Matching Screenshot 2) -->
     <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
-        <!-- Toolbar: Show per page + Search -->
+        <!-- Toolbar: chunk information and search -->
         <div class="p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-slate-100 text-xs">
-            <form method="GET" action="liabilities.php" class="flex items-center gap-2 text-slate-600">
+            <span class="text-slate-600">Records load in chunks of 80</span>
+            <form method="GET" action="liabilities.php" class="flex items-center gap-2">
                 <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
                 <input type="hidden" name="supplier" value="<?= htmlspecialchars($filterSupplier) ?>">
                 <input type="hidden" name="tx" value="<?= htmlspecialchars($filterTx) ?>">
                 <input type="hidden" name="term" value="<?= htmlspecialchars($filterTerm) ?>">
                 <input type="hidden" name="start_date" value="<?= htmlspecialchars($filterStartDate) ?>">
                 <input type="hidden" name="end_date" value="<?= htmlspecialchars($filterEndDate) ?>">
-                <input type="hidden" name="search" value="<?= htmlspecialchars($search) ?>">
-                <span>Show per page : Show</span>
-                <select name="per_page" onchange="this.form.submit()" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-bold text-slate-700 outline-none cursor-pointer">
-                    <option value="10" <?= $perPage == 10 ? 'selected' : '' ?>>10</option>
-                    <option value="25" <?= $perPage == 25 ? 'selected' : '' ?>>25</option>
-                    <option value="50" <?= $perPage == 50 ? 'selected' : '' ?>>50</option>
-                    <option value="100" <?= $perPage == 100 ? 'selected' : '' ?>>100</option>
-                </select>
-                <span>entries</span>
-            </form>
-
-            <form method="GET" action="liabilities.php" class="flex items-center gap-2">
-                <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
-                <input type="hidden" name="per_page" value="<?= $perPage ?>">
                 <label class="text-slate-600 font-medium">Search:</label>
                 <input type="text" name="search" value="<?= htmlspecialchars($search) ?>" placeholder="Search..." class="px-3 py-1.5 rounded-lg border border-slate-300 text-xs outline-none focus:border-[#c00000]">
             </form>
@@ -340,7 +320,7 @@ $totalSupplierDebt = array_sum(array_column($debtSuppliers, 'balance'));
                         <th class="py-3 px-3.5 text-center">Action</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="liabilities-tbody" class="divide-y divide-slate-100">
                     <?php if (empty($rows)): ?>
                     <tr>
                         <td colspan="11" class="py-12 text-center text-slate-400 font-medium">
@@ -378,11 +358,11 @@ $totalSupplierDebt = array_sum(array_column($debtSuppliers, 'balance'));
                         </td>
                         <td class="py-3 px-3.5 text-center">
                             <div class="inline-flex items-center gap-1.5">
-                                <button type="button" onclick='openEditModal(<?= json_encode($r, JSON_HEX_APOS | JSON_HEX_QUOT) ?>)'
+                                <button type="button" data-liability-action="edit" data-liability="<?= htmlspecialchars(json_encode($r, JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8') ?>"
                                         class="px-2.5 py-1 rounded-lg bg-[#c00000] hover:bg-red-700 text-white text-[11px] font-bold transition-colors cursor-pointer">
                                     Edit
                                 </button>
-                                <button type="button" onclick="openDeleteModal(<?= $r['id'] ?>, '<?= htmlspecialchars(addslashes($r['supplier_name']), ENT_QUOTES) ?>')"
+                                <button type="button" data-liability-action="delete" data-id="<?= (int) $r['id'] ?>" data-supplier="<?= htmlspecialchars($r['supplier_name'], ENT_QUOTES, 'UTF-8') ?>"
                                         class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-red-50 text-red-600 text-[11px] font-bold transition-colors cursor-pointer">
                                     Delete
                                 </button>
@@ -395,49 +375,9 @@ $totalSupplierDebt = array_sum(array_column($debtSuppliers, 'balance'));
             </table>
         </div>
 
-        <!-- Pagination Footer -->
         <div class="p-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100 text-xs">
-            <div class="text-slate-500">
-                <?php
-                $startItem = $totalRecords > 0 ? $offset + 1 : 0;
-                $endItem   = min($offset + $perPage, $totalRecords);
-                ?>
-                Showing <?= $startItem ?> to <?= $endItem ?> of <?= $totalRecords ?> entries
-            </div>
-
-            <?php if ($totalPages > 1): ?>
-            <?php
-            $qStr = 'branch=' . urlencode($currentBranch)
-                  . '&per_page=' . $perPage
-                  . '&supplier=' . urlencode($filterSupplier)
-                  . '&tx=' . urlencode($filterTx)
-                  . '&term=' . urlencode($filterTerm)
-                  . '&start_date=' . urlencode($filterStartDate)
-                  . '&end_date=' . urlencode($filterEndDate)
-                  . '&search=' . urlencode($search);
-            $winStart = max(1, $page - 2);
-            $winEnd   = min($totalPages, $winStart + 4);
-            $winStart = max(1, $winEnd - 4);
-            ?>
-            <div class="inline-flex items-center gap-1">
-                <a href="?page=<?= max(1, $page - 1) ?>&<?= $qStr ?>"
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 <?= $page <= 1 ? 'pointer-events-none opacity-50' : '' ?>">
-                    Previous
-                </a>
-
-                <?php for ($p = $winStart; $p <= $winEnd; $p++): ?>
-                    <a href="?page=<?= $p ?>&<?= $qStr ?>"
-                       class="px-3 py-1.5 rounded-lg font-bold <?= $p === $page ? 'bg-[#16a34a] text-white shadow-xs' : 'bg-slate-500 text-white hover:bg-slate-600' ?>">
-                        <?= $p ?>
-                    </a>
-                <?php endfor; ?>
-
-                <a href="?page=<?= min($totalPages, $page + 1) ?>&<?= $qStr ?>"
-                   class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 <?= $page >= $totalPages ? 'pointer-events-none opacity-50' : '' ?>">
-                    Next
-                </a>
-            </div>
-            <?php endif; ?>
+            <span id="liabilities-list-info" class="text-slate-500"></span>
+            <button type="button" id="liabilities-load-more" class="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-bold hover:bg-slate-50">Load more</button>
         </div>
     </div>
 </main>
@@ -510,7 +450,80 @@ $totalSupplierDebt = array_sum(array_column($debtSuppliers, 'balance'));
     </form>
 </div>
 
+<script src="includes/lazy_list.js?v=2"></script>
 <script>
+document.querySelectorAll('form[method="POST"]').forEach((form) => {
+    form.addEventListener('submit', () => {
+        window.clearLazyListCache('suppliers');
+        window.clearLazyListCache('liabilities');
+    });
+});
+
+function escapeLiabilityValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function renderLiabilityRow(row) {
+    const balanceClass = Number(row.remaining_balance || 0) > 0 ? 'text-[#c00000]' : 'text-emerald-600';
+    const transactionClass = row.transaction_type === 'Debit'
+        ? 'bg-emerald-50 text-emerald-700'
+        : 'bg-amber-50 text-amber-700';
+    const payload = escapeLiabilityValue(JSON.stringify(row));
+    const element = document.createElement('tr');
+    element.className = 'hover:bg-slate-50/80 transition-colors';
+    element.innerHTML = `
+        <td class="py-3 px-3.5 font-mono font-black text-[#c00000]">#${Number(row.id)}</td>
+        <td class="py-3 px-3.5 font-bold text-slate-800">${escapeLiabilityValue(row.supplier_name)}</td>
+        <td class="py-3 px-3.5 font-mono font-black text-[#c00000]">$${Number(row.paid_amount || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5 font-mono text-slate-600">$${Number(row.discount || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5 font-mono font-bold text-slate-800">$${Number(row.previous_balance || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5 font-mono font-black ${balanceClass}">$${Number(row.remaining_balance || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5"><span class="px-2.5 py-0.5 rounded-full ${transactionClass} font-bold text-[10px]">${escapeLiabilityValue(row.transaction_type)}</span></td>
+        <td class="py-3 px-3.5 font-mono text-slate-600">${escapeLiabilityValue(row.payment_date)}</td>
+        <td class="py-3 px-3.5 text-slate-600 max-w-[200px] truncate" title="${escapeLiabilityValue(row.description || '')}">${escapeLiabilityValue(row.description || '-')}</td>
+        <td class="py-3 px-3.5 text-slate-600"><span class="inline-flex items-center gap-1"><i data-lucide="user-circle" class="w-3.5 h-3.5 text-blue-600"></i><span>${escapeLiabilityValue(row.created_user || 'Admin')}</span></span></td>
+        <td class="py-3 px-3.5 text-center"><div class="inline-flex items-center gap-1.5">
+            <button type="button" data-liability-action="edit" data-liability="${payload}" class="px-2.5 py-1 rounded-lg bg-[#c00000] hover:bg-red-700 text-white text-[11px] font-bold transition-colors cursor-pointer">Edit</button>
+            <button type="button" data-liability-action="delete" data-id="${Number(row.id)}" data-supplier="${escapeLiabilityValue(row.supplier_name)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-red-50 text-red-600 text-[11px] font-bold transition-colors cursor-pointer">Delete</button>
+        </div></td>`;
+    return element;
+}
+
+document.getElementById('liabilities-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-liability-action]');
+    if (!button) return;
+    if (button.dataset.liabilityAction === 'edit') {
+        openEditModal(JSON.parse(button.dataset.liability));
+    } else {
+        openDeleteModal(Number(button.dataset.id), button.dataset.supplier);
+    }
+});
+
+window.initLazyList({
+    endpoint: 'api/list_liabilities.php',
+    cacheNamespace: 'liabilities',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'liabilities-tbody',
+    infoId: 'liabilities-list-info',
+    buttonId: 'liabilities-load-more',
+    initialCount: <?= count($rows) ?>,
+    total: <?= $totalRecords ?>,
+    hasMore: <?= $totalRecords > count($rows) ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'supplier' => $filterSupplier,
+        'tx' => $filterTx,
+        'term' => $filterTerm,
+        'start_date' => $filterStartDate,
+        'end_date' => $filterEndDate,
+        'search' => $search,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderLiabilityRow,
+    onRows: () => window.lucide?.createIcons(),
+    onError: (error) => alert(`Could not load more liabilities: ${error.message}`),
+});
+
 function openEditModal(row) {
     document.getElementById('edit-liab-id').value       = row.id;
     document.getElementById('edit-liab-supplier').value = row.supplier_name;

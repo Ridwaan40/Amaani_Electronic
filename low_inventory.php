@@ -35,8 +35,9 @@ if (!$isGlobalView) {
 ErpAuth::requirePermission($db, 'inventory.view', $branchId);
 
 $search = isset($_GET['q']) && is_string($_GET['q']) ? trim($_GET['q']) : '';
-$sql = 'SELECT p.id, p.sku, p.name, c.name AS category, u.code AS unit, '
+$groupedSql = 'SELECT p.id, p.sku, p.name, c.name AS category, u.code AS unit, '
     . 'b.name AS branch_name, bp.reorder_level, COALESCE(SUM(sb.qty_on_hand), 0) AS quantity '
+    . ', GREATEST(bp.reorder_level - COALESCE(SUM(sb.qty_on_hand), 0), 0) AS shortage '
     . 'FROM branch_products bp '
     . "JOIN products p ON p.id = bp.product_id AND p.status = 'active' AND p.product_kind = 'stock' "
     . 'JOIN branches b ON b.id = bp.branch_id '
@@ -48,32 +49,42 @@ $params = [];
 $types = '';
 
 if (!$isGlobalView) {
-    $sql .= ' AND bp.branch_id = ?';
+    $groupedSql .= ' AND bp.branch_id = ?';
     $types .= 'i';
     $params[] = $branchId;
 }
 if ($search !== '') {
-    $sql .= ' AND (p.name LIKE ? OR p.sku LIKE ? OR c.name LIKE ? OR b.name LIKE ?)';
+    $groupedSql .= ' AND (p.name LIKE ? OR p.sku LIKE ? OR c.name LIKE ? OR b.name LIKE ?)';
     $searchPattern = '%' . $search . '%';
     $types .= 'ssss';
     array_push($params, $searchPattern, $searchPattern, $searchPattern, $searchPattern);
 }
 
-$sql .= ' GROUP BY p.id, p.sku, p.name, c.name, u.code, b.name, bp.reorder_level '
-    . 'HAVING quantity <= bp.reorder_level '
-    . 'ORDER BY quantity ASC, p.name ASC, b.name ASC';
-$statement = $db->prepare($sql);
+$groupedSql .= ' GROUP BY p.id, p.sku, p.name, c.name, u.code, b.name, bp.reorder_level '
+    . 'HAVING quantity <= bp.reorder_level';
+$summaryStatement = $db->prepare(
+    'SELECT COUNT(*) AS total_rows, COALESCE(SUM(shortage), 0) AS total_shortage '
+    . 'FROM (' . $groupedSql . ') low_items'
+);
+if ($params !== []) {
+    $summaryStatement->bind_param($types, ...$params);
+}
+$summaryStatement->execute();
+$summary = $summaryStatement->get_result()->fetch_assoc();
+$summaryStatement->close();
+$totalRows = (int) ($summary['total_rows'] ?? 0);
+$totalShortage = (float) ($summary['total_shortage'] ?? 0);
+
+$statement = $db->prepare(
+    'SELECT * FROM (' . $groupedSql . ') low_items '
+    . 'ORDER BY quantity ASC, name ASC, branch_name ASC LIMIT 80 OFFSET 0'
+);
 if ($params !== []) {
     $statement->bind_param($types, ...$params);
 }
 $statement->execute();
 $lowInventoryItems = $statement->get_result()->fetch_all(MYSQLI_ASSOC);
 $statement->close();
-
-$totalShortage = 0.0;
-foreach ($lowInventoryItems as $item) {
-    $totalShortage += max(0.0, (float) $item['reorder_level'] - (float) $item['quantity']);
-}
 
 $currentBranch = $isGlobalView ? 'All Branches' : $selectedBranchName;
 require_once __DIR__ . '/includes/header.php';
@@ -97,7 +108,7 @@ require_once __DIR__ . '/includes/sidebar.php';
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
             <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">Low-stock products</span>
-            <p class="mt-1 text-2xl font-black text-amber-600"><?= count($lowInventoryItems) ?></p>
+            <p class="mt-1 text-2xl font-black text-amber-600"><?= $totalRows ?></p>
         </div>
         <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
             <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">Units below reorder level</span>
@@ -137,15 +148,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <th class="py-3 px-3 text-center">Action</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
-                    <?php if ($lowInventoryItems === []): ?>
-                    <tr>
-                        <td colspan="<?= $isGlobalView ? 10 : 9 ?>" class="py-12 text-center text-slate-400 font-medium">
-                            <i data-lucide="package-check" class="w-8 h-8 mx-auto text-emerald-400 mb-2"></i>
-                            <p>No low-inventory products found for this branch and search.</p>
-                        </td>
-                    </tr>
-                    <?php else: ?>
+                <tbody id="low-inventory-tbody" class="divide-y divide-slate-100">
                     <?php foreach ($lowInventoryItems as $index => $item): ?>
                     <?php
                     $quantity = (float) $item['quantity'];
@@ -175,11 +178,61 @@ require_once __DIR__ . '/includes/sidebar.php';
                         </td>
                     </tr>
                     <?php endforeach; ?>
-                    <?php endif; ?>
                 </tbody>
             </table>
         </div>
+        <div class="p-4 border-t border-slate-100 flex items-center justify-between gap-3 text-xs text-slate-500 font-medium">
+            <span id="low-inventory-list-info" aria-live="polite"></span>
+            <button id="low-inventory-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-red-600 text-white font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
+        </div>
     </div>
 </main>
+
+<script src="includes/lazy_list.js?v=2"></script>
+<script>
+function renderLowInventoryItem(item) {
+    const quantity = Number(item.quantity || 0);
+    const reorderLevel = Number(item.reorder_level || 0);
+    const shortage = Number(item.shortage || Math.max(0, reorderLevel - quantity));
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-3 font-mono text-slate-500">${Number(item.row_number)}</td>
+        <?php if ($isGlobalView): ?><td class="py-3 px-3 font-semibold text-slate-600">${escapeListValue(item.branch_name)}</td><?php endif; ?>
+        <td class="py-3 px-3 font-bold text-slate-900">${escapeListValue(item.name)}</td>
+        <td class="py-3 px-3 font-mono text-slate-600">${escapeListValue(item.sku)}</td>
+        <td class="py-3 px-3 text-slate-600">${escapeListValue(item.category || '—')}</td>
+        <td class="py-3 px-3 text-center font-mono font-bold text-red-600">${quantity.toFixed(3)} ${escapeListValue(item.unit || '')}</td>
+        <td class="py-3 px-3 text-center font-mono text-slate-700">${reorderLevel.toFixed(3)}</td>
+        <td class="py-3 px-3 text-center font-mono font-bold text-amber-600">${shortage.toFixed(3)}</td>
+        <td class="py-3 px-3 text-center"><span class="inline-flex px-2 py-1 rounded-full text-[10px] font-extrabold ${quantity <= 0 ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-700'}">${quantity <= 0 ? 'Out of Stock' : 'Low Stock'}</span></td>
+        <td class="py-3 px-3 text-center"><a href="inventory.php?branch=<?= rawurlencode($currentBranch) ?>&q=${encodeURIComponent(item.name || '')}" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 font-bold text-[11px]">View</a></td>`;
+    return row;
+}
+
+function escapeListValue(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+window.initLazyList({
+    endpoint: 'api/list_low_inventory.php',
+    cacheNamespace: 'low_inventory',
+    userId: <?= (int) $currentUser['id'] ?>,
+    tbodyId: 'low-inventory-tbody',
+    infoId: 'low-inventory-list-info',
+    buttonId: 'low-inventory-load-more',
+    initialCount: <?= count($lowInventoryItems) ?>,
+    total: <?= $totalRows ?>,
+    hasMore: <?= $totalRows > count($lowInventoryItems) ? 'true' : 'false' ?>,
+    params: <?= json_encode(['branch' => $currentBranch, 'q' => $search], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>,
+    renderRow: renderLowInventoryItem,
+    onError: (error) => alert(`Could not load more low-inventory records: ${error.message}`),
+});
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>
