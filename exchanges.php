@@ -168,8 +168,17 @@ $exchangeSql = "SELECT e.id, e.exchange_no AS exchange_number, e.exchange_date, 
     . "JOIN products old_product ON old_product.id = di.product_id "
     . "WHERE e.status IN ('completed', 'cancelled') "
     . ($allBranches ? '' : 'AND e.branch_id = ? ')
-    . 'ORDER BY e.id DESC';
+    . 'ORDER BY e.id DESC LIMIT 80';
 
+$exchangeCountSql = "SELECT COUNT(*) FROM exchanges e WHERE e.status IN ('completed', 'cancelled') "
+    . ($allBranches ? '' : 'AND e.branch_id = ?');
+$exchangeCountStatement = $db->prepare($exchangeCountSql);
+if (!$allBranches) {
+    $exchangeCountStatement->bind_param('i', $branchId);
+}
+$exchangeCountStatement->execute();
+$exchangeTotal = (int) $exchangeCountStatement->get_result()->fetch_row()[0];
+$exchangeCountStatement->close();
 $exchangeStatement = $db->prepare($exchangeSql);
 if (!$allBranches) {
     $exchangeStatement->bind_param('i', $branchId);
@@ -177,6 +186,7 @@ if (!$allBranches) {
 $exchangeStatement->execute();
 $exchanges = $exchangeStatement->get_result()->fetch_all(MYSQLI_ASSOC);
 $exchangeStatement->close();
+$exchangeHasMore = $exchangeTotal > count($exchanges);
 $csrfToken = ErpSecurity::csrfToken();
 if (empty($_SESSION['exchange_form_token'])) {
     $_SESSION['exchange_form_token'] = bin2hex(random_bytes(32));
@@ -224,6 +234,13 @@ $canCreateExchange = !$allBranches
     <?php endif; ?>
 
     <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
+        <div class="p-4 flex items-center justify-between gap-3 border-b border-slate-100 text-xs">
+            <span id="exchange-table-info" class="text-slate-500 font-medium" aria-live="polite"></span>
+            <button id="exchange-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 disabled:opacity-50">
+                Load more
+            </button>
+        </div>
         <div class="overflow-x-auto">
             <table class="w-full text-left text-xs">
                 <thead
@@ -239,7 +256,7 @@ $canCreateExchange = !$allBranches
                         <th class="py-3 px-4">Status / Actions</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="exchange-list-body" class="divide-y divide-slate-100">
                     <?php if (empty($exchanges)): ?>
                     <tr>
                         <td colspan="8" class="py-10 text-center text-slate-400 font-bold">No product exchanges
@@ -278,7 +295,7 @@ $canCreateExchange = !$allBranches
                             <?php if (ErpAuth::hasPermission($db, (int) $user['id'], (int) $exc['branch_id'], 'exchanges.cancel')): ?>
                             <details class="mt-2">
                                 <summary class="cursor-pointer text-red-600 font-bold">Cancel exchange</summary>
-                                <form method="POST" class="mt-2 space-y-2 min-w-56">
+                                <form method="POST" data-exchange-mutation class="mt-2 space-y-2 min-w-56">
                                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
                                     <input type="hidden" name="cancel_exchange_id" value="<?= (int) $exc['id'] ?>">
                                     <label class="block text-[10px] text-slate-600">
@@ -327,7 +344,7 @@ $canCreateExchange = !$allBranches
             <button onclick="document.getElementById('new-exc-modal').classList.add('hidden')"
                 class="text-slate-400 hover:text-slate-700 cursor-pointer">×</button>
         </div>
-        <form method="POST" class="space-y-3 text-xs">
+        <form method="POST" data-exchange-mutation class="space-y-3 text-xs">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
             <input type="hidden" name="request_token" value="<?= htmlspecialchars($exchangeFormToken) ?>">
             <input type="hidden" name="record_exchange" value="1">
@@ -468,6 +485,94 @@ $canCreateExchange = !$allBranches
     product.addEventListener('change', updateExchangeAmounts);
     appraisal.addEventListener('input', updateExchangeAmounts);
     account.addEventListener('change', updateExchangeAmounts);
+})();
+</script>
+
+<script src="includes/lazy_list.js"></script>
+<script>
+(() => {
+    const csrfToken = <?= json_encode($csrfToken, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+    const showAllBranches = <?= $allBranches ? 'true' : 'false' ?>;
+    const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+
+    const renderRow = (exchange) => {
+        const difference = Number(exchange.price_diff || 0);
+        const amount = difference > 0
+            ? `+$${difference.toFixed(2)}`
+            : (difference < 0 ? `-$${Math.abs(difference).toFixed(2)}` : '$0.00');
+        let status = '<span class="inline-flex px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-bold">Completed</span>';
+        if (exchange.status === 'cancelled') {
+            status = '<span class="inline-flex px-2 py-1 rounded-lg bg-slate-100 text-slate-600 font-bold">Cancelled</span>';
+        } else if (exchange.can_cancel) {
+            const refundFields = difference < 0
+                ? `<input type="hidden" name="refund_account_id" value="${Number(exchange.refund_account_id || 0)}">
+                    <label class="block text-[10px] text-slate-600">
+                        <input type="checkbox" name="refund_received" value="1" required class="mr-1">
+                        Customer repaid the original refund.
+                    </label>
+                    <input type="text" name="refund_reference_no" maxlength="60" placeholder="Reimbursement reference"
+                        class="w-full px-2 py-1.5 rounded-lg border border-slate-200">`
+                : '';
+            status += `<details class="mt-2">
+                <summary class="cursor-pointer text-red-600 font-bold">Cancel exchange</summary>
+                <form method="POST" data-exchange-mutation class="mt-2 space-y-2 min-w-56">
+                    <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+                    <input type="hidden" name="cancel_exchange_id" value="${Number(exchange.id)}">
+                    <label class="block text-[10px] text-slate-600">
+                        <input type="checkbox" name="replacement_returned" value="1" required class="mr-1">
+                        Both items are physically available for return.
+                    </label>
+                    ${refundFields}
+                    <input type="text" name="cancel_reason" maxlength="255" required placeholder="Cancellation reason"
+                        class="w-full px-2 py-1.5 rounded-lg border border-slate-200">
+                    <button type="submit" class="px-2.5 py-1.5 rounded-lg bg-red-600 text-white font-bold">
+                        Confirm cancellation
+                    </button>
+                </form>
+            </details>`;
+        }
+
+        const row = document.createElement('tr');
+        row.className = 'hover:bg-slate-50/80 transition-colors';
+        row.innerHTML = `
+            <td class="py-3 px-4 font-mono font-bold text-[#0B2A5B]">
+                ${escapeHtml(exchange.exchange_number)}
+                ${showAllBranches ? `<span class="block text-[10px] font-normal text-slate-400">${escapeHtml(exchange.branch_name)}</span>` : ''}
+            </td>
+            <td class="py-3 px-4 font-mono text-slate-600">${escapeHtml(exchange.exchange_date)}</td>
+            <td class="py-3 px-4 font-bold text-slate-900">${escapeHtml(exchange.customer_name)}</td>
+            <td class="py-3 px-4 text-red-600 font-medium">${escapeHtml(exchange.returned_item)}</td>
+            <td class="py-3 px-4 text-emerald-700 font-bold">${escapeHtml(exchange.new_item)}</td>
+            <td class="py-3 px-4 text-right font-black text-slate-900">${amount}</td>
+            <td class="py-3 px-4 text-slate-500">${escapeHtml(exchange.notes)}</td>
+            <td class="py-3 px-4">${status}</td>`;
+        return row;
+    };
+
+    window.initLazyList({
+        endpoint: 'api/list_exchanges.php',
+        cacheNamespace: 'exchanges',
+        userId: <?= (int) $user['id'] ?>,
+        tbodyId: 'exchange-list-body',
+        infoId: 'exchange-table-info',
+        buttonId: 'exchange-load-more',
+        initialCount: <?= count($exchanges) ?>,
+        total: <?= $exchangeTotal ?>,
+        hasMore: <?= $exchangeHasMore ? 'true' : 'false' ?>,
+        params: {
+            branch: <?= json_encode($currentBranch, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
+        },
+        renderRow,
+        onError: (error) => alert(`Could not load more exchanges: ${error.message}`),
+    });
+
+    document.addEventListener('submit', (event) => {
+        if (event.target.matches('[data-exchange-mutation]')) {
+            window.clearLazyListCache('exchanges');
+        }
+    });
 })();
 </script>
 

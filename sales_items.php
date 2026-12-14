@@ -7,8 +7,7 @@ $filterProduct   = trim($_GET['product']    ?? '');
 $filterRef       = trim($_GET['ref']        ?? '');
 $filterStartDate = trim($_GET['start_date'] ?? '');
 $filterEndDate   = trim($_GET['end_date']   ?? '');
-$perPage         = intval($_GET['per_page'] ?? 25);
-if ($perPage <= 0) $perPage = 25;
+$perPage         = 80;
 
 // ── Build query ──────────────────────────────────────────────────────────────
 $where  = ["s.status <> 'cancelled'"];
@@ -89,7 +88,15 @@ $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-$totalItemsCount = count($items);
+$countStmt = $pdo->prepare(
+    "SELECT COUNT(*) FROM sale_items si JOIN sales s ON s.id = si.sale_id "
+    . 'LEFT JOIN products p ON p.id = si.product_id '
+    . 'LEFT JOIN branches b ON b.id = s.branch_id '
+    . "WHERE $whereClause"
+);
+$countStmt->execute($params);
+$totalItemsCount = (int) $countStmt->fetchColumn();
+$hasMoreItems = $totalItemsCount > count($items);
 
 // ── Build Invoice Master Data for JavaScript ─────────────────────────────────
 // Map of transaction_id => { sale info, items: [...] }
@@ -175,7 +182,7 @@ foreach ($items as $it) {
             </div>
 
             <!-- Filter Form -->
-            <form method="GET" action="sales_items.php" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end text-xs">
+            <form id="sales-items-filter-form" method="GET" action="sales_items.php" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end text-xs">
                 <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
 
                 <!-- Filter By Product -->
@@ -236,16 +243,8 @@ foreach ($items as $it) {
                 <span class="text-xs text-slate-400 font-medium">Showing latest line item records</span>
             </div>
 
-            <!-- Show per page dropdown -->
             <div class="px-4 py-2.5 bg-white border-b border-slate-100 text-xs text-slate-600 flex items-center gap-1.5 font-medium">
-                <span>Show per page : Show</span>
-                <select onchange="location.href='sales_items.php?branch=<?= urlencode($currentBranch) ?>&per_page=' + this.value" class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none cursor-pointer">
-                    <option value="10" <?= $perPage === 10 ? 'selected' : '' ?>>10</option>
-                    <option value="25" <?= $perPage === 25 ? 'selected' : '' ?>>25</option>
-                    <option value="50" <?= $perPage === 50 ? 'selected' : '' ?>>50</option>
-                    <option value="100" <?= $perPage === 100 ? 'selected' : '' ?>>100</option>
-                </select>
-                <span>records</span>
+                <span>Records load in chunks of 80</span>
             </div>
 
             <!-- Table Container -->
@@ -479,22 +478,11 @@ foreach ($items as $it) {
 
             <!-- ── 4. TABLE FOOTER & PAGINATION ────────────────────────── -->
             <div class="px-4 py-3 bg-white border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
-                <span class="text-xs text-slate-500 font-medium">
-                    Showing 1 to <?= $totalItemsCount ?> of <?= $totalItemsCount ?> line items
-                </span>
-
-                <!-- Pagination buttons -->
-                <div class="flex items-center gap-1.5">
-                    <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer transition-colors">
-                        Previous
-                    </button>
-                    <button type="button" class="px-3 py-1 rounded-lg bg-green-600 text-white text-xs font-bold shadow-xs cursor-pointer">
-                        1
-                    </button>
-                    <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer transition-colors">
-                        Next
-                    </button>
-                </div>
+                <span id="sales-items-list-info" class="text-xs text-slate-500 font-medium" aria-live="polite"></span>
+                <button id="sales-items-load-more" type="button" hidden
+                    class="px-4 py-2 rounded-lg bg-[#c00000] text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50">
+                    Load more
+                </button>
             </div>
         </div>
     </div>
@@ -695,6 +683,7 @@ foreach ($items as $it) {
 }
 </style>
 
+<script src="includes/lazy_list.js"></script>
 <script>
 // Master Invoice Registry from PHP
 const invoiceRegistry = <?= json_encode($invoiceRegistry, JSON_UNESCAPED_UNICODE) ?>;
@@ -864,6 +853,108 @@ function esc(str) {
     div.textContent = str;
     return div.innerHTML;
 }
+
+function salesItemsEscape(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function addSalesItemToInvoiceRegistry(item) {
+    const txId = item.transaction_id || `#${item.id}`;
+    const txKey = String(txId).replaceAll('#', '');
+    if (!invoiceRegistry[txKey]) {
+        invoiceRegistry[txKey] = {
+            txId,
+            cleanTx: txKey,
+            customerName: item.customer_name || 'Walk-In Customer',
+            customerPhone: item.customer_phone || 'N/A',
+            cashier: item.created_by || 'Admin',
+            branch: item.branch || 'Boorama Branch',
+            date: item.sale_date || (item.created_at || '').slice(0, 10),
+            returnDate: item.return_date || '',
+            returnStatus: item.return_status || 'none',
+            paymentMethod: item.payment_method || 'Cash On Hand',
+            subtotal: Number(item.subtotal ?? item.total_price ?? 0),
+            discount: Number(item.discount ?? 0),
+            totalSale: Number(item.total_sale ?? item.total_price ?? 0),
+            paidAmount: Number(item.paid_amount ?? item.total_price ?? 0),
+            balance: Number(item.balance ?? 0),
+            notes: item.sale_notes || '',
+            items: [],
+        };
+    }
+    if (!invoiceRegistry[txKey].items.some((current) => Number(current.id) === Number(item.id))) {
+        invoiceRegistry[txKey].items.push({
+            id: item.id,
+            name: item.product_name || 'Product',
+            unit: item.unit || 'Pcs',
+            qty: Number(item.qty || 1),
+            soldPrice: Number(item.sold_price || 0),
+            totalPrice: Number(item.total_price || 0),
+            saleType: item.sale_type || 'Retail',
+        });
+    }
+}
+
+function renderSalesItemRow(item) {
+    addSalesItemToInvoiceRegistry(item);
+    const id = Number(item.id);
+    const name = item.product_name || 'Product';
+    const price = Number(item.sold_price || 0);
+    const total = Number(item.total_price || price * Number(item.qty || 1));
+    const txId = item.transaction_id || `#${id}`;
+    const txKey = String(txId).replaceAll('#', '');
+    const createdAt = item.created_at ? new Date(String(item.created_at).replace(' ', 'T')) : null;
+    const dateLabel = createdAt && !Number.isNaN(createdAt.getTime())
+        ? createdAt.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+        : '';
+    const row = document.createElement('tr');
+    row.className = 'hover:bg-slate-50/80 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-3 font-semibold text-slate-500">#${id}</td>
+        <td class="py-3 px-4 font-bold text-slate-900">${salesItemsEscape(name)}</td>
+        <td class="py-3 px-3">${salesItemsEscape(item.unit || 'Pcs')}</td>
+        <td class="py-3 px-3 text-center font-extrabold">${Number(item.qty || 1)}</td>
+        <td class="py-3 px-3 text-right font-black text-blue-600">$${price.toFixed(2)}</td>
+        <td class="py-3 px-3 text-right text-slate-400">$${Number(item.previous_price ?? price).toFixed(2)}</td>
+        <td class="py-3 px-3 text-right text-slate-600">$${Number(item.last_price ?? price).toFixed(2)}</td>
+        <td class="py-3 px-3 text-center">${salesItemsEscape(item.sale_type || 'Retail')}</td>
+        <td class="py-3 px-4 text-right font-black text-emerald-600">$${total.toFixed(2)}</td>
+        <td class="py-3 px-4">${salesItemsEscape(item.branch || 'Boorama Branch')}</td>
+        <td class="py-3 px-3 font-mono font-bold">${salesItemsEscape(txId)}</td>
+        <td class="py-3 px-3">${salesItemsEscape(item.created_by || 'Admin')}</td>
+        <td class="py-3 px-3 text-slate-500">${salesItemsEscape(dateLabel)}</td>
+        <td class="py-3 px-3 text-center"><button type="button" data-invoice-key="${salesItemsEscape(txKey)}"
+            class="px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 font-bold">Invoice</button></td>`;
+    return row;
+}
+
+document.getElementById('sales-items-filter-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('sales_items');
+});
+
+const salesItemsLoader = window.initLazyList({
+    endpoint: 'api/list_sales_items.php',
+    cacheNamespace: 'sales_items',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'sales-items-table',
+    infoId: 'sales-items-list-info',
+    buttonId: 'sales-items-load-more',
+    initialCount: <?= count($items) ?>,
+    total: <?= $totalItemsCount ?>,
+    hasMore: <?= $hasMoreItems ? 'true' : 'false' ?>,
+    params: <?= json_encode([
+        'branch' => $currentBranch,
+        'product' => $filterProduct,
+        'ref' => $filterRef,
+        'start_date' => $filterStartDate,
+        'end_date' => $filterEndDate,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
+    renderRow: renderSalesItemRow,
+    onError: (error) => alert(`Could not load more sales items: ${error.message}`),
+});
+
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

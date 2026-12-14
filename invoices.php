@@ -12,9 +12,8 @@ $filterMethod    = trim($_GET['method']     ?? '');
 $filterCashier   = trim($_GET['cashier']    ?? '');
 $filterStartDate = trim($_GET['start_date'] ?? '');
 $filterEndDate   = trim($_GET['end_date']   ?? '');
-$perPage         = intval($_GET['per_page'] ?? 25);
+$perPage         = 80;
 $viewMode        = trim($_GET['view']       ?? 'item'); // 'item' | 'invoice'
-if ($perPage <= 0) $perPage = 25;
 
 // ── Build query ──────────────────────────────────────────────────────────────
 $where  = ["s.status <> 'cancelled'"];
@@ -117,6 +116,18 @@ $sql = "SELECT si.id,
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$countStmt = $pdo->prepare(
+    'SELECT COUNT(*) FROM sale_items si '
+    . 'JOIN sales s ON s.id = si.sale_id '
+    . 'LEFT JOIN customers c ON c.id = s.customer_id '
+    . 'LEFT JOIN products p ON p.id = si.product_id '
+    . 'LEFT JOIN branches b ON b.id = s.branch_id '
+    . 'LEFT JOIN users u ON u.id = s.created_by '
+    . "WHERE $whereClause"
+);
+$countStmt->execute($params);
+$totalItemsCount = (int) $countStmt->fetchColumn();
+$hasMoreItems = $totalItemsCount > count($items);
 
 // Cashiers list for filter dropdown
 $cashierRows = $pdo->query(
@@ -124,7 +135,6 @@ $cashierRows = $pdo->query(
     . "JOIN users u ON u.id = s.created_by "
     . "ORDER BY u.full_name"
 )->fetchAll(PDO::FETCH_COLUMN);
-$totalItemsCount = count($items);
 
 // ── Build Transaction Master Map for JavaScript ──────────────────────────────
 $transMap = [];
@@ -202,7 +212,7 @@ foreach ($items as $it) {
             </a>
         </div>
 
-        <form method="GET" action="invoices.php" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end text-xs">
+        <form id="invoices-filter-form" method="GET" action="invoices.php" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end text-xs">
             <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
 
             <!-- Filter By Customer -->
@@ -315,16 +325,8 @@ foreach ($items as $it) {
             </div>
         </div>
 
-        <!-- Show per page dropdown -->
         <div class="px-4 py-2 bg-white border-b border-slate-100 text-xs text-slate-600 flex items-center gap-1.5 font-medium">
-            <span>Show per page : Show</span>
-            <select onchange="location.href='invoices.php?branch=<?= urlencode($currentBranch) ?>&per_page=' + this.value" class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none cursor-pointer">
-                <option value="10" <?= $perPage === 10 ? 'selected' : '' ?>>10</option>
-                <option value="25" <?= $perPage === 25 ? 'selected' : '' ?>>25</option>
-                <option value="50" <?= $perPage === 50 ? 'selected' : '' ?>>50</option>
-                <option value="100" <?= $perPage === 100 ? 'selected' : '' ?>>100</option>
-            </select>
-            <span>records</span>
+            <span>Records load in chunks of 80</span>
         </div>
 
         <!-- Table Container -->
@@ -521,21 +523,11 @@ foreach ($items as $it) {
 
         <!-- ── 4. TABLE FOOTER & PAGINATION ────────────────────────── -->
         <div class="px-4 py-3 bg-white border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <span class="text-xs text-slate-500 font-medium">
-                Showing 1 to <?= $totalItemsCount ?> of <?= $totalItemsCount ?> records
-            </span>
-
-            <div class="flex items-center gap-1.5">
-                <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer">
-                    Previous
-                </button>
-                <button type="button" class="px-3 py-1 rounded-lg bg-green-600 text-white text-xs font-bold shadow-xs cursor-pointer">
-                    1
-                </button>
-                <button type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer">
-                    Next
-                </button>
-            </div>
+            <span id="invoices-list-info" class="text-xs text-slate-500 font-medium" aria-live="polite"></span>
+            <button id="invoices-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-[#c00000] text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -843,10 +835,121 @@ foreach ($items as $it) {
 }
 </style>
 
+<script src="includes/lazy_list.js"></script>
 <script>
 // Transaction registry passed from PHP
 const transMap = <?= json_encode($transMap, JSON_UNESCAPED_UNICODE) ?>;
 let activeTxKey = null;
+let invoicesLoader = null;
+let invoiceSearchTimer = null;
+
+function invoicesEscape(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+}
+
+function addInvoiceItemToRegistry(item) {
+    const txId = item.transaction_id || `#${item.id}`;
+    const txKey = String(txId).replaceAll('#', '');
+    if (!transMap[txKey]) {
+        transMap[txKey] = {
+            txId,
+            cleanTx: txKey,
+            customerName: item.customer_name || 'Walk-In-Customer',
+            customerPhone: item.customer_phone || 'N/A',
+            cashier: item.created_by || 'Admin',
+            branch: item.branch || 'Boorama Branch',
+            date: item.sale_date || (item.created_at || '').slice(0, 10),
+            createdAt: item.created_at || '',
+            returnDate: item.return_date || '',
+            returnStatus: item.return_status || 'none',
+            paymentMethod: item.payment_method || 'Cash On Hand',
+            subtotal: Number(item.subtotal ?? item.total_price ?? 0),
+            discount: Number(item.discount ?? 0),
+            totalSale: Number(item.total_sale ?? item.total_price ?? 0),
+            paidAmount: Number(item.paid_amount ?? 0),
+            balance: Number(item.balance ?? 0),
+            notes: item.sale_notes || '',
+            items: [],
+        };
+    }
+    if (!transMap[txKey].items.some((current) => Number(current.id) === Number(item.id))) {
+        transMap[txKey].items.push({
+            id: item.id,
+            name: item.product_name || 'Product',
+            unit: item.unit || 'Pcs',
+            qty: Number(item.qty || 1),
+            soldPrice: Number(item.sold_price || 0),
+            totalPrice: Number(item.total_price || 0),
+            saleType: item.sale_type || 'product',
+        });
+    }
+}
+
+function renderInvoiceRow(item) {
+    addInvoiceItemToRegistry(item);
+    const id = Number(item.id);
+    const txId = item.transaction_id || `#${id}`;
+    const txKey = String(txId).replaceAll('#', '');
+    const name = item.product_name || 'Product';
+    const qty = Number(item.qty || 0);
+    const availableQty = Math.max(0, qty - Number(item.returned_qty || 0));
+    const soldPrice = Number(item.sold_price || 0);
+    const totalPrice = Number(item.total_price ?? soldPrice * qty);
+    const paidAmount = Number(item.paid_amount || 0);
+    const balance = Number(item.balance ?? Math.max(0, Number(item.total_sale || 0) - paidAmount));
+    const method = item.payment_method || 'Cash On Hand';
+    const statusClass = paidAmount <= 0
+        ? 'bg-red-100 text-red-700 border-red-200'
+        : (balance > 0.009 ? 'bg-orange-100 text-orange-700 border-orange-200' : 'bg-slate-100 text-slate-700 border-slate-200');
+    const statusLabel = paidAmount <= 0 ? 'CREDIT' : method;
+    const statusDot = paidAmount <= 0 ? 'bg-red-500' : (balance > 0.009 ? 'bg-orange-500' : 'bg-emerald-500');
+    const returnStatus = String(item.return_status || 'none').toLowerCase();
+    const createdAt = item.created_at ? new Date(String(item.created_at).replace(' ', 'T')) : null;
+    const dateLabel = createdAt && !Number.isNaN(createdAt.getTime())
+        ? createdAt.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+        : '';
+    const row = document.createElement('tr');
+    row.id = `sale-row-${id}`;
+    row.className = 'hover:bg-slate-50/80 transition-colors';
+    row.innerHTML = `
+        <td class="py-3 px-3 font-semibold"><span class="font-mono font-bold">${invoicesEscape(txId)}</span>
+            ${returnStatus === 'full' ? '<span class="block text-[9px] font-black text-red-700">RETURNED</span>' : (returnStatus === 'partial' ? '<span class="block text-[9px] font-black text-amber-700">PARTIALLY RETURNED</span>' : '')}</td>
+        <td class="py-3 px-4 font-bold text-slate-900">${invoicesEscape(item.customer_name || 'Walk-In-Customer')}</td>
+        <td class="py-3 px-3 font-mono text-slate-600">${invoicesEscape(item.customer_phone || 'N/A')}</td>
+        <td class="py-3 px-4 font-bold text-slate-900">${invoicesEscape(name)}</td>
+        <td class="py-3 px-3 text-center">${qty} ${invoicesEscape(item.unit || 'Pcs')}</td>
+        <td class="py-3 px-3 text-right font-bold">$${soldPrice.toFixed(2)}</td>
+        <td class="py-3 px-4 text-right font-black text-blue-600">$${totalPrice.toFixed(2)}</td>
+        <td class="py-3 px-3"><span class="inline-flex items-center gap-1.5 ${statusClass}">${invoicesEscape(statusLabel)}</span>
+            ${balance > 0.009 ? `<span class="block text-[10px] text-orange-500 font-semibold">Due: $${balance.toFixed(2)}</span>` : ''}</td>
+        <td class="py-3 px-4 text-slate-700">${invoicesEscape(item.created_by || 'Admin')}</td>
+        <td class="py-3 px-3 text-slate-500">${invoicesEscape(dateLabel)}</td>
+        <td class="py-3 px-4 text-center"><div class="inline-flex items-center gap-1">
+            <button type="button" data-lazy-action="view" data-tx="${invoicesEscape(txKey)}" class="p-1.5 rounded-lg bg-blue-50 text-blue-600" title="View Sold Products">View</button>
+            <button type="button" data-lazy-action="print" data-tx="${invoicesEscape(txKey)}" class="p-1.5 rounded-lg bg-slate-50 text-slate-600" title="Print Invoice">Print</button>
+            <button type="button" data-lazy-action="edit" data-id="${id}" data-name="${invoicesEscape(name)}" data-qty="${qty}" data-price="${soldPrice}" class="p-1.5 rounded-lg bg-amber-50 text-amber-600" title="Edit Sale Item">Edit</button>
+            ${item.sale_type === 'product' && availableQty > 0 ? `<button type="button" data-lazy-action="return" data-id="${id}" data-name="${invoicesEscape(name)}" data-qty="${availableQty}" class="p-1.5 rounded-lg bg-orange-50 text-orange-600" title="Return Sales Item">Return</button>` : ''}
+            <button type="button" data-lazy-action="delete" data-id="${id}" data-name="${invoicesEscape(name)}" class="p-1.5 rounded-lg bg-red-50 text-red-600" title="Delete">Delete</button>
+        </div></td>`;
+    return row;
+}
+
+document.getElementById('invoices-tbody')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-lazy-action]');
+    if (!button) return;
+    const { lazyAction, tx, id, name, qty, price } = button.dataset;
+    if (lazyAction === 'view') openSoldProductsModal(tx);
+    if (lazyAction === 'print') printInvoiceDirect(tx);
+    if (lazyAction === 'edit') openEditSaleModal(Number(id), name, Number(qty), Number(price));
+    if (lazyAction === 'return') returnSaleItemRow(Number(id), name, Number(qty));
+    if (lazyAction === 'delete') deleteSaleItemRow(Number(id), name);
+});
+
+document.getElementById('invoices-filter-form')?.addEventListener('submit', () => {
+    window.clearLazyListCache('invoices');
+});
 
 // ── 1. MODAL: SOLD PRODUCTS (Screenshot 3) ──────────────────────────────────
 function openSoldProductsModal(txKey) {
@@ -1069,6 +1172,7 @@ function submitEditSaleForm(e) {
     .then(r => r.json())
     .then(res => {
         if (res.success) {
+            window.clearLazyListCache('invoices');
             closeEditSaleModal();
             location.reload();
         } else {
@@ -1093,6 +1197,7 @@ function returnSaleItemRow(id, name, qty) {
     .then(r => r.json())
     .then(res => {
         if (res.success) {
+            window.clearLazyListCache('invoices');
             // Remove row from DOM immediately — no page reload needed
             const row = document.getElementById('sale-row-' + id);
             if (row) {
@@ -1129,6 +1234,7 @@ function deleteSaleItemRow(id, name) {
     .then(r => r.json())
     .then(res => {
         if (res.success) {
+            window.clearLazyListCache('invoices');
             location.reload();
         } else {
             alert('Error deleting item: ' + (res.error || 'Failed to delete.'));
@@ -1138,14 +1244,16 @@ function deleteSaleItemRow(id, name) {
 }
 
 
-// ── Client-side Quick Search Filter ─────────────────────────────────────────
+// ── Search all invoice rows through the chunk endpoint ───────────────────────
 function filterLedgerTable(query) {
-    const q = query.toLowerCase();
-    const rows = document.querySelectorAll('#invoices-tbody tr');
-    rows.forEach(tr => {
-        const text = tr.textContent.toLowerCase();
-        tr.style.display = text.includes(q) ? '' : 'none';
-    });
+    clearTimeout(invoiceSearchTimer);
+    invoiceSearchTimer = setTimeout(() => {
+        if (!invoicesLoader) return;
+        invoicesLoader.reset({
+            ...invoiceListParams,
+            q: query.trim(),
+        });
+    }, 250);
 }
 
 // ── Client-side Table Sort ──────────────────────────────────────────────────
@@ -1194,6 +1302,32 @@ function esc(str) {
     d.textContent = str;
     return d.innerHTML;
 }
+
+const invoiceListParams = <?= json_encode([
+    'branch' => $currentBranch,
+    'customer' => $filterCustomer,
+    'phone' => $filterPhone,
+    'product' => $filterProduct,
+    'method' => $filterMethod,
+    'cashier' => $filterCashier,
+    'start_date' => $filterStartDate,
+    'end_date' => $filterEndDate,
+], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+
+invoicesLoader = window.initLazyList({
+    endpoint: 'api/list_invoices.php',
+    cacheNamespace: 'invoices',
+    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
+    tbodyId: 'invoices-ledger-table',
+    infoId: 'invoices-list-info',
+    buttonId: 'invoices-load-more',
+    initialCount: <?= count($items) ?>,
+    total: <?= $totalItemsCount ?>,
+    hasMore: <?= $hasMoreItems ? 'true' : 'false' ?>,
+    params: invoiceListParams,
+    renderRow: renderInvoiceRow,
+    onError: (error) => alert(`Could not load more invoices: ${error.message}`),
+});
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

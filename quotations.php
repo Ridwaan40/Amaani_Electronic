@@ -250,13 +250,25 @@ $quoteSql = "SELECT q.id, q.branch_id, q.quotation_no AS quotation_number, q.sta
              JOIN customers c ON c.id = q.customer_id
              JOIN branches b ON b.id = q.branch_id";
 if ($showAllBranches) {
-    $quotes = $pdo->query($quoteSql . ' ORDER BY q.id DESC')->fetchAll(PDO::FETCH_ASSOC);
+    $quoteCountQuery = $pdo->query(
+        'SELECT COUNT(*) FROM quotations q JOIN customers c ON c.id = q.customer_id '
+        . 'JOIN branches b ON b.id = q.branch_id'
+    );
+    $quotationTotal = (int) $quoteCountQuery->fetchColumn();
+    $quotes = $pdo->query($quoteSql . ' ORDER BY q.id DESC LIMIT 80')->fetchAll(PDO::FETCH_ASSOC);
 } else {
-    $quoteSql .= ' WHERE q.branch_id = ? ORDER BY q.id DESC';
+    $quoteCountQuery = $pdo->prepare(
+        'SELECT COUNT(*) FROM quotations q JOIN customers c ON c.id = q.customer_id '
+        . 'JOIN branches b ON b.id = q.branch_id WHERE q.branch_id = ?'
+    );
+    $quoteCountQuery->execute([$selectedBranchId]);
+    $quotationTotal = (int) $quoteCountQuery->fetchColumn();
+    $quoteSql .= ' WHERE q.branch_id = ? ORDER BY q.id DESC LIMIT 80';
     $quoteQuery = $pdo->prepare($quoteSql);
     $quoteQuery->execute([$selectedBranchId]);
     $quotes = $quoteQuery->fetchAll(PDO::FETCH_ASSOC);
 }
+$quotationHasMore = $quotationTotal > count($quotes);
 $csrfToken = ErpSecurity::csrfToken();
 $quotationCatalogJson = json_encode(
     $productsByBranch,
@@ -306,17 +318,7 @@ require_once __DIR__ . '/includes/sidebar.php';
     <!-- Quotations Table Card -->
     <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
         <div class="p-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-100 text-xs">
-            <label class="flex items-center gap-2 text-slate-600">
-                <span>Show</span>
-                <select id="quotation-page-size" class="px-2 py-1 rounded-lg border border-slate-200 text-slate-700 font-bold cursor-pointer">
-                    <option value="10">10</option>
-                    <option value="25" selected>25</option>
-                    <option value="50">50</option>
-                    <option value="100">100</option>
-                    <option value="all">All</option>
-                </select>
-                <span>entries</span>
-            </label>
+            <span class="text-slate-600">Records load in chunks of 80</span>
             <label class="flex items-center gap-2 text-slate-600">
                 <span>Search:</span>
                 <input id="quotation-search" type="search" placeholder="Search quotations..."
@@ -338,7 +340,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                         <th class="py-3 px-4 text-right">Actions</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="quotation-list-body" class="divide-y divide-slate-100">
                     <?php if (empty($quotes)): ?>
                     <tr>
                         <td data-empty-state colspan="9" class="py-10 text-center text-slate-400 font-bold">No quotations on file.</td>
@@ -394,7 +396,7 @@ require_once __DIR__ . '/includes/sidebar.php';
                                 </a>
                                 <?php endif; ?>
                                 <?php if ((int) $q['item_count'] > 0 && $canConvertQuote): ?>
-                                <form method="POST" onsubmit="return confirm('Convert this quotation to an active sales invoice?')" class="inline">
+                                <form method="POST" data-convert-quote class="inline">
                                     <input type="hidden" name="convert_quote_id" value="<?= $q['id'] ?>">
                                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
                                     <button type="submit" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shadow-xs cursor-pointer">
@@ -416,7 +418,10 @@ require_once __DIR__ . '/includes/sidebar.php';
         </div>
         <div class="p-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100 text-xs">
             <span id="quotation-table-info" class="text-slate-500 font-medium" aria-live="polite"></span>
-            <nav id="quotation-pagination" class="inline-flex items-center gap-1" aria-label="Quotations table pagination"></nav>
+            <button id="quotation-load-more" type="button" hidden
+                class="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-50">
+                Load more
+            </button>
         </div>
     </div>
 </main>
@@ -491,126 +496,120 @@ require_once __DIR__ . '/includes/sidebar.php';
     </div>
 </div>
 
+<script src="includes/lazy_list.js"></script>
 <script>
 (() => {
+    const quotationCsrfToken = <?= json_encode($csrfToken, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
     const table = document.getElementById('quotations-table');
-    const tbody = table?.tBodies[0];
+    const tbody = document.getElementById('quotation-list-body');
     const searchInput = document.getElementById('quotation-search');
-    const pageSizeSelect = document.getElementById('quotation-page-size');
-    const info = document.getElementById('quotation-table-info');
-    const pagination = document.getElementById('quotation-pagination');
-    if (!table || !tbody || !searchInput || !pageSizeSelect || !info || !pagination) {
-        return;
-    }
+    let searchTimer = null;
+    let sortColumn = '';
+    let sortDirection = 'desc';
 
-    const rows = Array.from(tbody.querySelectorAll('tr[data-quotation-row]'));
-    const emptyState = tbody.querySelector('[data-empty-state]')?.closest('tr');
-    const noResultsRow = document.createElement('tr');
-    noResultsRow.hidden = true;
-    noResultsRow.innerHTML = '<td colspan="9" class="py-10 text-center text-slate-400 font-bold">No quotations match your search.</td>';
-    tbody.append(noResultsRow);
+    const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    })[character]);
+    const params = () => ({
+        branch: <?= json_encode($currentBranch, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
+        q: searchInput.value.trim(),
+        sort: sortColumn,
+        direction: sortDirection,
+    });
 
-    let currentPage = 1;
-    let sortColumn = -1;
-    let sortDirection = 1;
-
-    const getFilteredRows = () => {
-        const query = searchInput.value.trim().toLocaleLowerCase();
-        const filteredRows = rows.filter((row) => row.textContent.toLocaleLowerCase().includes(query));
-
-        if (sortColumn >= 0) {
-            filteredRows.sort((left, right) => {
-                const leftValue = left.cells[sortColumn].dataset.sortValue || left.cells[sortColumn].textContent.trim();
-                const rightValue = right.cells[sortColumn].dataset.sortValue || right.cells[sortColumn].textContent.trim();
-                return leftValue.localeCompare(rightValue, undefined, { numeric: true, sensitivity: 'base' }) * sortDirection;
-            });
+    const renderRow = (quote) => {
+        const status = String(quote.status || '');
+        const statusBadge = status === 'Converted'
+            ? '<span class="bg-emerald-100 text-emerald-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">CONVERTED</span>'
+            : (status === 'Pending'
+                ? '<span class="bg-blue-100 text-blue-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">PENDING</span>'
+                : `<span class="bg-slate-100 text-slate-700 text-[10px] font-extrabold px-2 py-0.5 rounded-full">${escapeHtml(status.toUpperCase())}</span>`);
+        const editHref = `quotations.php?${new URLSearchParams({
+            branch: <?= json_encode($currentBranch, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
+            edit_quote_id: String(quote.id),
+        }).toString()}`;
+        let actions = '';
+        if (status === 'Pending') {
+            if (quote.can_edit) {
+                actions += `<a href="${escapeHtml(editHref)}" class="inline-block px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px]">Edit</a>`;
+            }
+            if (Number(quote.item_count) > 0 && quote.can_convert) {
+                actions += `<form method="POST" class="inline" data-convert-quote>
+                    <input type="hidden" name="convert_quote_id" value="${Number(quote.id)}">
+                    <input type="hidden" name="csrf_token" value="${escapeHtml(quotationCsrfToken)}">
+                    <button type="submit" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shadow-xs cursor-pointer">Convert to Invoice</button>
+                </form>`;
+            } else if (Number(quote.item_count) === 0 && !quote.can_edit) {
+                actions += '<span class="text-[11px] text-slate-400 font-semibold">Product lines required</span>';
+            }
+        } else {
+            actions = '<span class="text-[11px] text-slate-400 font-semibold">Processed</span>';
         }
 
-        return filteredRows;
+        const row = document.createElement('tr');
+        row.dataset.quotationRow = '';
+        row.className = 'hover:bg-slate-50/80 transition-colors';
+        const values = [
+            quote.quotation_number, quote.customer_name, quote.branch, quote.quote_date,
+            quote.valid_until, quote.items_summary, Number(quote.total_amount || 0), status,
+        ];
+        row.innerHTML = `
+            <td data-sort-value="${escapeHtml(values[0])}" class="py-3 px-4 font-mono font-bold text-slate-900">${escapeHtml(values[0])}</td>
+            <td data-sort-value="${escapeHtml(values[1])}" class="py-3 px-4 font-bold text-slate-900">${escapeHtml(values[1])}</td>
+            <td data-sort-value="${escapeHtml(values[2])}" class="py-3 px-4 text-slate-500">${escapeHtml(values[2])}</td>
+            <td data-sort-value="${escapeHtml(values[3])}" class="py-3 px-4 font-mono text-slate-600">${escapeHtml(values[3])}</td>
+            <td data-sort-value="${escapeHtml(values[4])}" class="py-3 px-4 font-mono text-slate-600">${escapeHtml(values[4])}</td>
+            <td data-sort-value="${escapeHtml(values[5])}" class="py-3 px-4 text-slate-700 max-w-xs truncate">${escapeHtml(values[5])}</td>
+            <td data-sort-value="${escapeHtml(values[6])}" class="py-3 px-4 text-right font-black text-slate-900">$${Number(values[6]).toFixed(2)}</td>
+            <td data-sort-value="${escapeHtml(values[7])}" class="py-3 px-4 text-center">${statusBadge}</td>
+            <td class="py-3 px-4 text-right">${actions}</td>`;
+        return row;
     };
 
-    const renderPagination = (pageCount) => {
-        pagination.replaceChildren();
-
-        const addButton = (label, page, disabled, active = false) => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.textContent = label;
-            button.disabled = disabled;
-            button.setAttribute('aria-label', label === 'Previous' || label === 'Next' ? label + ' page' : 'Page ' + label);
-            button.className = active
-                ? 'px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-bold shadow-xs disabled:opacity-50'
-                : 'px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 disabled:opacity-50';
-            button.addEventListener('click', () => {
-                currentPage = page;
-                renderTable();
-            });
-            pagination.append(button);
-        };
-
-        const pageWindowStart = Math.max(1, Math.min(currentPage - 2, pageCount - 4));
-        const pageWindowEnd = Math.min(pageCount, pageWindowStart + 4);
-        addButton('Previous', Math.max(1, currentPage - 1), currentPage <= 1);
-        for (let page = pageWindowStart; page <= pageWindowEnd; page += 1) {
-            addButton(String(page), page, false, page === currentPage);
-        }
-        addButton('Next', Math.min(pageCount, currentPage + 1), currentPage >= pageCount);
-    };
-
-    const renderTable = () => {
-        const filteredRows = getFilteredRows();
-        const pageSize = pageSizeSelect.value === 'all' ? Math.max(filteredRows.length, 1) : Number(pageSizeSelect.value);
-        const pageCount = Math.max(1, Math.ceil(filteredRows.length / pageSize));
-        currentPage = Math.min(currentPage, pageCount);
-        const startIndex = (currentPage - 1) * pageSize;
-        const visibleRows = new Set(filteredRows.slice(startIndex, startIndex + pageSize));
-        const filteredRowSet = new Set(filteredRows);
-        const orderedRows = filteredRows.concat(rows.filter((row) => !filteredRowSet.has(row)));
-
-        orderedRows.forEach((row) => {
-            row.hidden = !visibleRows.has(row);
-            tbody.append(row);
-        });
-        if (emptyState) {
-            emptyState.hidden = rows.length > 0;
-        }
-        noResultsRow.hidden = rows.length === 0 || filteredRows.length > 0;
-        tbody.append(noResultsRow);
-
-        const visibleStart = filteredRows.length === 0 ? 0 : startIndex + 1;
-        const visibleEnd = Math.min(startIndex + pageSize, filteredRows.length);
-        info.textContent = `Showing ${visibleStart} to ${visibleEnd} of ${filteredRows.length} entries`;
-        renderPagination(pageCount);
-    };
+    const loader = window.initLazyList({
+        endpoint: 'api/list_quotations.php',
+        cacheNamespace: 'quotations',
+        userId: <?= (int) $userId ?>,
+        tbodyId: 'quotation-list-body',
+        infoId: 'quotation-table-info',
+        buttonId: 'quotation-load-more',
+        initialCount: <?= count($quotes) ?>,
+        total: <?= $quotationTotal ?>,
+        hasMore: <?= $quotationHasMore ? 'true' : 'false' ?>,
+        params: params(),
+        renderRow,
+        onError: (error) => alert(`Could not load more quotations: ${error.message}`),
+    });
 
     searchInput.addEventListener('input', () => {
-        currentPage = 1;
-        renderTable();
-    });
-    pageSizeSelect.addEventListener('change', () => {
-        currentPage = 1;
-        renderTable();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => loader.reset(params()), 250);
     });
     table.querySelectorAll('[data-sort-column]').forEach((button) => {
         button.addEventListener('click', () => {
-            const column = Number(button.dataset.sortColumn);
-            sortDirection = sortColumn === column ? sortDirection * -1 : 1;
+            const column = String(button.dataset.sortColumn);
+            sortDirection = sortColumn === column && sortDirection === 'asc' ? 'desc' : 'asc';
             sortColumn = column;
-
             table.querySelectorAll('[data-sort-column]').forEach((sortButton) => {
-                const header = sortButton.closest('th');
-                const indicator = sortButton.querySelector('[data-sort-indicator]');
-                const isActive = Number(sortButton.dataset.sortColumn) === sortColumn;
-                header.setAttribute('aria-sort', isActive ? (sortDirection === 1 ? 'ascending' : 'descending') : 'none');
-                indicator.textContent = isActive ? (sortDirection === 1 ? '↑' : '↓') : '↕';
+                const active = sortButton === button;
+                sortButton.closest('th').setAttribute('aria-sort', active ? `${sortDirection === 'asc' ? 'ascending' : 'descending'}` : 'none');
+                sortButton.querySelector('[data-sort-indicator]').textContent = active ? (sortDirection === 'asc' ? '↑' : '↓') : '↕';
             });
-
-            currentPage = 1;
-            renderTable();
+            loader.reset(params());
         });
     });
-
-    renderTable();
+    document.getElementById('quotation-form')?.addEventListener('submit', () => {
+        window.clearLazyListCache('quotations');
+    });
+    tbody.addEventListener('submit', (event) => {
+        if (event.target.matches('[data-convert-quote]')) {
+            if (!confirm('Convert this quotation to an active sales invoice?')) {
+                event.preventDefault();
+                return;
+            }
+            window.clearLazyListCache('quotations');
+        }
+    });
 })();
 </script>
 
