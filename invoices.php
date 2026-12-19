@@ -3,6 +3,7 @@ require_once __DIR__ . '/backend/bootstrap.php';
 ErpSecurity::csrfToken();
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/includes/pagination_controls.php';
 
 // ── Filter parameters ────────────────────────────────────────────────────────
 $filterCustomer  = trim($_GET['customer']   ?? '');
@@ -12,8 +13,10 @@ $filterMethod    = trim($_GET['method']     ?? '');
 $filterCashier   = trim($_GET['cashier']    ?? '');
 $filterStartDate = trim($_GET['start_date'] ?? '');
 $filterEndDate   = trim($_GET['end_date']   ?? '');
-$perPage         = 80;
+$perPage         = intval($_GET['per_page'] ?? 10);
 $viewMode        = trim($_GET['view']       ?? 'item'); // 'item' | 'invoice'
+if ($perPage <= 0) $perPage = 10;
+$pageNum         = max(1, intval($_GET['page'] ?? 1));
 
 // ── Build query ──────────────────────────────────────────────────────────────
 $where  = ["s.status <> 'cancelled'"];
@@ -71,7 +74,110 @@ if (!empty($filterEndDate)) {
 
 $whereClause = implode(" AND ", $where);
 
+$fromJoinSql = "FROM sale_items si
+        JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN customers c ON c.id = s.customer_id
+        LEFT JOIN products p ON p.id = si.product_id
+        LEFT JOIN branches b ON b.id = s.branch_id
+        LEFT JOIN users u ON u.id = s.created_by
+        WHERE $whereClause";
+
+$countStmt = $pdo->prepare("SELECT COUNT(*) $fromJoinSql");
+$countStmt->execute($params);
+$totalItemsCount = (int) $countStmt->fetchColumn();
+$totalPages      = max(1, (int) ceil($totalItemsCount / $perPage));
+$pageNum         = max(1, min($totalPages, $pageNum));
+$offset          = ($pageNum - 1) * $perPage;
+$showingFrom     = $totalItemsCount > 0 ? ($offset + 1) : 0;
+$showingTo       = min($totalItemsCount, $offset + $perPage);
+
+$buildInvoicesUrl = static function (array $overrides) use (
+    $currentBranch,
+    $filterCustomer,
+    $filterPhone,
+    $filterProduct,
+    $filterMethod,
+    $filterCashier,
+    $filterStartDate,
+    $filterEndDate,
+    $perPage,
+    $viewMode,
+    $pageNum
+): string {
+    $q = array_merge([
+        'branch'     => $currentBranch,
+        'customer'   => $filterCustomer,
+        'phone'      => $filterPhone,
+        'product'    => $filterProduct,
+        'method'     => $filterMethod,
+        'cashier'    => $filterCashier,
+        'start_date' => $filterStartDate,
+        'end_date'   => $filterEndDate,
+        'per_page'   => $perPage,
+        'view'       => $viewMode !== 'item' ? $viewMode : '',
+        'page'       => $pageNum,
+    ], $overrides);
+    $q = array_filter($q, static fn($v) => $v !== '' && $v !== null);
+    return 'invoices.php?' . http_build_query($q);
+};
+
 $sql = "SELECT si.id,
+               s.id             AS sale_id,
+               s.sale_no        AS transaction_id,
+               COALESCE(NULLIF(si.description, ''), p.name, 'Service') AS product_name,
+               CASE WHEN si.item_kind = 'service' THEN 'Service' ELSE COALESCE(p.unit, 'Pcs') END AS unit,
+               si.qty,
+               si.returned_qty,
+               si.unit_price    AS sold_price,
+               si.line_total    AS total_price,
+               si.item_kind     AS sale_type,
+               u.full_name      AS created_by,
+               b.name           AS branch,
+               c.name           AS customer_name,
+               c.phone          AS customer_phone,
+               s.subtotal,
+               s.discount_amount AS discount,
+               s.net_total      AS total_sale,
+               s.paid_amount,
+               s.balance_amount AS balance,
+               COALESCE(
+                   (SELECT GROUP_CONCAT(DISTINCT pm.name ORDER BY pm.sort_order SEPARATOR ', ')
+                    FROM customer_payments cp
+                    JOIN payment_methods pm ON pm.id = cp.payment_method_id
+                    WHERE cp.sale_id = s.id AND cp.direction = 'in'
+                      AND cp.purpose = 'sale' AND cp.status = 'posted'),
+                   CASE WHEN s.paid_amount <= 0 THEN 'Credit' ELSE 'Unspecified' END
+               ) AS payment_method,
+               s.notes          AS sale_notes,
+               s.sale_date,
+               (SELECT MAX(sr.return_date) FROM sales_returns sr WHERE sr.sale_id = s.id) AS return_date,
+               s.return_status AS return_status,
+               s.status         AS sale_status,
+               s.sale_datetime  AS created_at
+        $fromJoinSql
+        ORDER BY si.id DESC
+        LIMIT $perPage OFFSET $offset";
+
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
+$items = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Cashiers list for filter dropdown
+$cashierRows = $pdo->query(
+    "SELECT DISTINCT u.full_name FROM sales s "
+    . "JOIN users u ON u.id = s.created_by "
+    . "ORDER BY u.full_name"
+)->fetchAll(PDO::FETCH_COLUMN);
+
+// ── Build Transaction Master Map for JavaScript ──────────────────────────────
+$transMap = [];
+$pageSaleIds = array_values(array_unique(array_filter(array_map(static fn($r) => intval($r['sale_id'] ?? 0), $items))));
+$mapItems = $items;
+if (!empty($pageSaleIds)) {
+    $ph = implode(',', array_fill(0, count($pageSaleIds), '?'));
+    $mapStmt = $pdo->prepare("
+        SELECT si.id,
+               s.id             AS sale_id,
                s.sale_no        AS transaction_id,
                COALESCE(NULLIF(si.description, ''), p.name, 'Service') AS product_name,
                CASE WHEN si.item_kind = 'service' THEN 'Service' ELSE COALESCE(p.unit, 'Pcs') END AS unit,
@@ -109,36 +215,13 @@ $sql = "SELECT si.id,
         LEFT JOIN products p ON p.id = si.product_id
         LEFT JOIN branches b ON b.id = s.branch_id
         LEFT JOIN users u ON u.id = s.created_by
-        WHERE $whereClause
-        ORDER BY si.id DESC
-        LIMIT $perPage";
-
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$items = $stmt->fetchAll(PDO::FETCH_ASSOC);
-$countStmt = $pdo->prepare(
-    'SELECT COUNT(*) FROM sale_items si '
-    . 'JOIN sales s ON s.id = si.sale_id '
-    . 'LEFT JOIN customers c ON c.id = s.customer_id '
-    . 'LEFT JOIN products p ON p.id = si.product_id '
-    . 'LEFT JOIN branches b ON b.id = s.branch_id '
-    . 'LEFT JOIN users u ON u.id = s.created_by '
-    . "WHERE $whereClause"
-);
-$countStmt->execute($params);
-$totalItemsCount = (int) $countStmt->fetchColumn();
-$hasMoreItems = $totalItemsCount > count($items);
-
-// Cashiers list for filter dropdown
-$cashierRows = $pdo->query(
-    "SELECT DISTINCT u.full_name FROM sales s "
-    . "JOIN users u ON u.id = s.created_by "
-    . "ORDER BY u.full_name"
-)->fetchAll(PDO::FETCH_COLUMN);
-
-// ── Build Transaction Master Map for JavaScript ──────────────────────────────
-$transMap = [];
-foreach ($items as $it) {
+        WHERE s.id IN ($ph)
+        ORDER BY si.id ASC
+    ");
+    $mapStmt->execute($pageSaleIds);
+    $mapItems = $mapStmt->fetchAll(PDO::FETCH_ASSOC);
+}
+foreach ($mapItems as $it) {
     $txId = $it['transaction_id'] ?? ('#' . $it['id']);
     $txKey = str_replace('#', '', $txId);
 
@@ -214,6 +297,7 @@ foreach ($items as $it) {
 
         <form id="invoices-filter-form" method="GET" action="invoices.php" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end text-xs">
             <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
+            <input type="hidden" name="per_page" value="<?= $perPage ?>">
 
             <!-- Filter By Customer -->
             <div>
@@ -326,7 +410,13 @@ foreach ($items as $it) {
         </div>
 
         <div class="px-4 py-2 bg-white border-b border-slate-100 text-xs text-slate-600 flex items-center gap-1.5 font-medium">
-            <span>Records load in chunks of 80</span>
+            <span>Show per page : Show</span>
+            <select onchange="location.href=this.value" class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none cursor-pointer">
+                <?php foreach ([10, 25, 50, 100] as $ppOpt): ?>
+                <option value="<?= htmlspecialchars($buildInvoicesUrl(['per_page' => $ppOpt, 'page' => 1])) ?>" <?= $perPage === $ppOpt ? 'selected' : '' ?>><?= $ppOpt ?></option>
+                <?php endforeach; ?>
+            </select>
+            <span>records</span>
         </div>
 
         <!-- Table Container -->
@@ -522,7 +612,14 @@ foreach ($items as $it) {
         </div>
 
         <!-- ── 4. TABLE FOOTER & PAGINATION ────────────────────────── -->
-        <div class="px-4 py-3 bg-white border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
+        <div id="invoices-pag-footer" class="px-4 py-3 bg-white border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <span class="text-xs text-slate-500 font-medium">
+                Showing <?= $showingFrom ?> to <?= $showingTo ?> of <?= $totalItemsCount ?> records
+            </span>
+
+            <?php renderSalesPagination($pageNum, $totalPages, $buildInvoicesUrl); ?>
+        </div>
+        <div id="invoices-search-footer" class="hidden px-4 py-3 bg-white border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
             <span id="invoices-list-info" class="text-xs text-slate-500 font-medium" aria-live="polite"></span>
             <button id="invoices-load-more" type="button" hidden
                 class="px-4 py-2 rounded-lg bg-[#c00000] text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50">
@@ -1263,13 +1360,27 @@ function deleteSaleItemRow(id, name) {
 
 
 // ── Search all invoice rows through the chunk endpoint ───────────────────────
+const initialInvoicesTbodyHtml = document.getElementById('invoices-tbody')?.innerHTML || '';
 function filterLedgerTable(query) {
     clearTimeout(invoiceSearchTimer);
+    const trimmed = query.trim();
+    const pagFooter = document.getElementById('invoices-pag-footer');
+    const searchFooter = document.getElementById('invoices-search-footer');
+    if (trimmed === '') {
+        const tbody = document.getElementById('invoices-tbody');
+        if (tbody) tbody.innerHTML = initialInvoicesTbodyHtml;
+        if (pagFooter) pagFooter.classList.remove('hidden');
+        if (searchFooter) searchFooter.classList.add('hidden');
+        window.lucide?.createIcons();
+        return;
+    }
+    if (pagFooter) pagFooter.classList.add('hidden');
+    if (searchFooter) searchFooter.classList.remove('hidden');
     invoiceSearchTimer = setTimeout(() => {
         if (!invoicesLoader) return;
         invoicesLoader.reset({
             ...invoiceListParams,
-            q: query.trim(),
+            q: trimmed,
         });
     }, 250);
 }
@@ -1341,7 +1452,7 @@ invoicesLoader = window.initLazyList({
     buttonId: 'invoices-load-more',
     initialCount: <?= count($items) ?>,
     total: <?= $totalItemsCount ?>,
-    hasMore: <?= $hasMoreItems ? 'true' : 'false' ?>,
+    hasMore: false,
     params: invoiceListParams,
     renderRow: renderInvoiceRow,
     onError: (error) => alert(`Could not load more invoices: ${error.message}`),

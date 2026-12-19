@@ -100,8 +100,8 @@ $paymentOffset = max(0, $offset - $debtorTotal);
 $paymentLimit = 80 - count($rows);
 if ($paymentLimit > 0 && $paymentOffset < $paymentTotal) {
     $paymentQuery = $lazyListPdo->prepare(
-        'SELECT cp.id, cp.id AS row_id, \'payment\' AS row_type, cp.payment_no AS invoice_number, '
-        . 'c.name AS customer_name, c.phone AS customer_phone, cp.created_at AS paid_at, '
+        'SELECT cp.id, cp.customer_id, cp.id AS row_id, \'payment\' AS row_type, cp.payment_no AS invoice_number, '
+        . 'c.name AS customer_name, c.phone AS customer_phone, c.current_balance AS customer_current_balance, cp.created_at AS paid_at, '
         . 'u.full_name AS created_user, cp.previous_balance, cp.discount_amount AS discount, cp.amount, '
         . 'cp.balance_after AS remaining_balance, pm.name AS payment_method, b.name AS department '
         . $paymentFromSql . ' JOIN branches b ON b.id = cp.branch_id '

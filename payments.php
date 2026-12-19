@@ -115,7 +115,8 @@ $debtors = $debtorStmt->fetchAll(PDO::FETCH_ASSOC);
 // Fetch data
 $initialPaymentLimit = max(0, 80 - count($debtors));
 $sql = "
-    SELECT cp.id, cp.payment_no AS invoice_number, c.name AS customer_name, c.phone AS customer_phone,
+    SELECT cp.id, cp.customer_id, cp.payment_no AS invoice_number, c.name AS customer_name, c.phone AS customer_phone,
+        c.current_balance AS customer_current_balance,
         cp.created_at AS paid_at, u.full_name AS created_user,
         cp.previous_balance, cp.discount_amount AS discount, cp.amount,
         cp.balance_after AS remaining_balance, pm.name AS payment_method, b.name AS department
@@ -289,7 +290,10 @@ $totalPaymentListRecords = $totalDebtors + $totalRecords;
                             $dispId = '#' . ($p['id'] + 349); // Matching #359 format in image 4
                             $userDisplay = !empty($p['created_user']) ? $p['created_user'] : 'N/A';
                             $dateDisplay = !empty($p['paid_at']) ? date('d-m-Y H:i', strtotime($p['paid_at'])) : date('d-m-Y H:i');
-                            $isBalZero = floatval($p['remaining_balance']) <= 0;
+                            $isBalZero = floatval($p['remaining_balance']) <= 0.001;
+                            $isCustPaidFull = floatval($p['customer_current_balance'] ?? $p['remaining_balance']) <= 0.001;
+                            $isPartialPayment = (!$isBalZero && floatval($p['amount']) > 0);
+                            $showPayNow = (!$isBalZero && !$isCustPaidFull);
                         ?>
                         <tr class="hover:bg-slate-50/70 transition-colors">
                             <td class="py-3 px-3.5 font-bold text-red-600 font-mono"><?= $dispId ?></td>
@@ -301,7 +305,17 @@ $totalPaymentListRecords = $totalDebtors + $totalRecords;
                             <td class="py-3 px-3.5 font-bold <?= $isBalZero ? 'text-emerald-600' : 'text-[#c00000]' ?>">
                                 $<?= number_format($p['remaining_balance'], 2, '.', '') ?>
                             </td>
-                            <td class="py-3 px-3.5 text-slate-700"><?= htmlspecialchars($p['payment_method'] ?: 'Cash') ?></td>
+                            <td class="py-3 px-3.5 text-slate-700">
+                                <?php if ($isPartialPayment): ?>
+                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-100 text-orange-700 border border-orange-200 font-bold text-[10px]">
+                                        <span class="w-1.5 h-1.5 rounded-full bg-orange-500"></span>
+                                        Partial
+                                    </span>
+                                    <span class="block text-[10px] text-slate-400 mt-0.5"><?= htmlspecialchars($p['payment_method'] ?: 'Cash') ?></span>
+                                <?php else: ?>
+                                    <?= htmlspecialchars($p['payment_method'] ?: 'Cash') ?>
+                                <?php endif; ?>
+                            </td>
                             <td class="py-3 px-3.5 text-slate-600"><?= htmlspecialchars($p['department'] ?: 'Boorama Branch') ?></td>
                             <td class="py-3 px-3.5 text-slate-600">
                                 <span class="inline-flex items-center gap-1 text-slate-700">
@@ -312,6 +326,12 @@ $totalPaymentListRecords = $totalDebtors + $totalRecords;
                             <td class="py-3 px-3.5 font-mono text-slate-500"><?= $dateDisplay ?></td>
                             <td class="py-3 px-3.5 text-center">
                                 <div class="inline-flex items-center gap-1.5">
+                                    <?php if ($showPayNow): ?>
+                                        <a href="add_payment.php?customer_id=<?= intval($p['customer_id']) ?>"
+                                           class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors">
+                                            Pay Now
+                                        </a>
+                                    <?php endif; ?>
                                     <a href="payment_receipt.php?id=<?= $p['id'] ?>"
                                        class="px-2.5 py-1 rounded bg-[#c00000] hover:bg-red-700 text-white font-bold text-[11px] transition-colors">
                                         Invoice
@@ -455,9 +475,20 @@ function renderPaymentRow(payment) {
     }
 
     const remaining = Number(payment.remaining_balance || 0);
+    const amountPaid = Number(payment.amount || 0);
+    const custCurrBal = Number(payment.customer_current_balance ?? remaining);
+    const isPartial = remaining > 0.001 && amountPaid > 0;
+    const showPayNow = remaining > 0.001 && custCurrBal > 0.001;
     const id = Number(payment.id);
+    const custId = Number(payment.customer_id || 0);
     const displayId = `#${id + 349}`;
     const dateDisplay = paymentDateDisplay(payment.paid_at);
+    const methodHtml = isPartial
+        ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-100 text-orange-700 border border-orange-200 font-bold text-[10px]"><span class="w-1.5 h-1.5 rounded-full bg-orange-500"></span>Partial</span><span class="block text-[10px] text-slate-400 mt-0.5">${escapePaymentValue(payment.payment_method || 'Cash')}</span>`
+        : escapePaymentValue(payment.payment_method || 'Cash');
+    const payNowBtn = (showPayNow && custId > 0)
+        ? `<a href="add_payment.php?customer_id=${custId}" class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors">Pay Now</a>`
+        : '';
     row.className = 'hover:bg-slate-50/70 transition-colors';
     row.innerHTML = `
         <td class="py-3 px-3.5 font-bold text-red-600 font-mono">${displayId}</td>
@@ -465,13 +496,14 @@ function renderPaymentRow(payment) {
         <td class="py-3 px-3.5 font-mono text-slate-600">${escapePaymentValue(payment.customer_phone || '-')}</td>
         <td class="py-3 px-3.5 font-medium text-slate-700">$${Number(payment.previous_balance || 0).toFixed(2)}</td>
         <td class="py-3 px-3.5 font-medium text-slate-500">$${Number(payment.discount || 0).toFixed(2)}</td>
-        <td class="py-3 px-3.5 font-bold text-[#c00000]">$${Number(payment.amount || 0).toFixed(2)}</td>
+        <td class="py-3 px-3.5 font-bold text-[#c00000]">$${amountPaid.toFixed(2)}</td>
         <td class="py-3 px-3.5 font-bold ${remaining <= 0 ? 'text-emerald-600' : 'text-[#c00000]'}">$${remaining.toFixed(2)}</td>
-        <td class="py-3 px-3.5 text-slate-700">${escapePaymentValue(payment.payment_method || 'Cash')}</td>
+        <td class="py-3 px-3.5 text-slate-700">${methodHtml}</td>
         <td class="py-3 px-3.5 text-slate-600">${escapePaymentValue(payment.department || 'Boorama Branch')}</td>
         <td class="py-3 px-3.5 text-slate-600"><span class="inline-flex items-center gap-1 text-slate-700"><i data-lucide="user" class="w-3.5 h-3.5 text-cyan-600 inline"></i><span>${escapePaymentValue(payment.created_user || 'N/A')}</span></span></td>
         <td class="py-3 px-3.5 font-mono text-slate-500">${escapePaymentValue(dateDisplay)}</td>
         <td class="py-3 px-3.5 text-center"><div class="inline-flex items-center gap-1.5">
+            ${payNowBtn}
             <a href="payment_receipt.php?id=${id}" class="px-2.5 py-1 rounded bg-[#c00000] hover:bg-red-700 text-white font-bold text-[11px] transition-colors">Invoice</a>
             <button type="button" onclick="openDeleteModal('payments.php?delete_id=${id}')" class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-[11px] transition-colors cursor-pointer">Delete</button>
         </div></td>`;

@@ -1,13 +1,16 @@
 <?php
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/includes/pagination_controls.php';
 
 // ── Filter parameters ────────────────────────────────────────────────────────
 $filterProduct   = trim($_GET['product']    ?? '');
 $filterRef       = trim($_GET['ref']        ?? '');
 $filterStartDate = trim($_GET['start_date'] ?? '');
 $filterEndDate   = trim($_GET['end_date']   ?? '');
-$perPage         = 80;
+$perPage         = intval($_GET['per_page'] ?? 10);
+if ($perPage <= 0) $perPage = 10;
+$pageNum         = max(1, intval($_GET['page'] ?? 1));
 
 // ── Build query ──────────────────────────────────────────────────────────────
 $where  = ["s.status <> 'cancelled'"];
@@ -43,7 +46,88 @@ if (!empty($filterEndDate)) {
 
 $whereClause = implode(" AND ", $where);
 
+$fromJoinSql = "FROM sale_items si
+        JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN customers c ON c.id = s.customer_id
+        LEFT JOIN products p ON p.id = si.product_id
+        LEFT JOIN branches b ON b.id = s.branch_id
+        LEFT JOIN users u ON u.id = s.created_by
+        WHERE $whereClause";
+
+$countStmt = $pdo->prepare("SELECT COUNT(*) $fromJoinSql");
+$countStmt->execute($params);
+$totalItemsCount = (int) $countStmt->fetchColumn();
+$totalPages      = max(1, (int) ceil($totalItemsCount / $perPage));
+$pageNum         = max(1, min($totalPages, $pageNum));
+$offset          = ($pageNum - 1) * $perPage;
+$showingFrom     = $totalItemsCount > 0 ? ($offset + 1) : 0;
+$showingTo       = min($totalItemsCount, $offset + $perPage);
+
+$buildSalesItemsUrl = static function (array $overrides) use ($currentBranch, $filterProduct, $filterRef, $filterStartDate, $filterEndDate, $perPage, $pageNum): string {
+    $q = array_merge([
+        'branch'     => $currentBranch,
+        'product'    => $filterProduct,
+        'ref'        => $filterRef,
+        'start_date' => $filterStartDate,
+        'end_date'   => $filterEndDate,
+        'per_page'   => $perPage,
+        'page'       => $pageNum,
+    ], $overrides);
+    $q = array_filter($q, static fn($v) => $v !== '' && $v !== null);
+    return 'sales_items.php?' . http_build_query($q);
+};
+
 $sql = "SELECT si.id,
+               s.id             AS sale_id,
+               s.sale_no        AS transaction_id,
+               COALESCE(NULLIF(si.description, ''), p.name, 'Service') AS product_name,
+               CASE WHEN si.item_kind = 'service' THEN 'Service' ELSE COALESCE(p.unit, 'Pcs') END AS unit,
+               si.qty,
+               si.unit_price    AS sold_price,
+               si.line_total    AS total_price,
+               si.item_kind     AS sale_type,
+               u.full_name      AS created_by,
+               b.name           AS branch,
+               c.name           AS customer_name,
+               c.phone          AS customer_phone,
+               s.subtotal,
+               s.discount_amount AS discount,
+               s.net_total      AS total_sale,
+               s.paid_amount,
+               s.balance_amount AS balance,
+               COALESCE(
+                   (SELECT GROUP_CONCAT(DISTINCT pm.name ORDER BY pm.sort_order SEPARATOR ', ')
+                    FROM customer_payments cp
+                    JOIN payment_methods pm ON pm.id = cp.payment_method_id
+                    WHERE cp.sale_id = s.id AND cp.direction = 'in'
+                      AND cp.purpose = 'sale' AND cp.status = 'posted'),
+                   CASE WHEN s.paid_amount <= 0 THEN 'Credit' ELSE 'Unspecified' END
+               ) AS payment_method,
+               s.notes          AS sale_notes,
+               s.sale_date,
+               (SELECT MAX(sr.return_date) FROM sales_returns sr WHERE sr.sale_id = s.id) AS return_date,
+               s.return_status AS return_status,
+               s.status         AS sale_status,
+               s.sale_datetime  AS created_at
+        $fromJoinSql
+        ORDER BY si.id DESC
+        LIMIT $perPage OFFSET $offset";
+
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
+$items = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// ── Build Invoice Master Data for JavaScript ─────────────────────────────────
+// Map of transaction_id => { sale info, items: [...] }
+$invoiceRegistry = [];
+
+$pageSaleIds = array_values(array_unique(array_filter(array_map(static fn($r) => intval($r['sale_id'] ?? 0), $items))));
+$registryItems = $items;
+if (!empty($pageSaleIds)) {
+    $ph = implode(',', array_fill(0, count($pageSaleIds), '?'));
+    $regStmt = $pdo->prepare("
+        SELECT si.id,
+               s.id             AS sale_id,
                s.sale_no        AS transaction_id,
                COALESCE(NULLIF(si.description, ''), p.name, 'Service') AS product_name,
                CASE WHEN si.item_kind = 'service' THEN 'Service' ELSE COALESCE(p.unit, 'Pcs') END AS unit,
@@ -80,30 +164,15 @@ $sql = "SELECT si.id,
         LEFT JOIN products p ON p.id = si.product_id
         LEFT JOIN branches b ON b.id = s.branch_id
         LEFT JOIN users u ON u.id = s.created_by
-        WHERE $whereClause
-        ORDER BY si.id DESC
-        LIMIT $perPage";
+        WHERE s.id IN ($ph)
+        ORDER BY si.id ASC
+    ");
+    $regStmt->execute($pageSaleIds);
+    $registryItems = $regStmt->fetchAll(PDO::FETCH_ASSOC);
+}
 
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$items = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-$countStmt = $pdo->prepare(
-    "SELECT COUNT(*) FROM sale_items si JOIN sales s ON s.id = si.sale_id "
-    . 'LEFT JOIN products p ON p.id = si.product_id '
-    . 'LEFT JOIN branches b ON b.id = s.branch_id '
-    . "WHERE $whereClause"
-);
-$countStmt->execute($params);
-$totalItemsCount = (int) $countStmt->fetchColumn();
-$hasMoreItems = $totalItemsCount > count($items);
-
-// ── Build Invoice Master Data for JavaScript ─────────────────────────────────
-// Map of transaction_id => { sale info, items: [...] }
-$invoiceRegistry = [];
-
-// Pre-fill from fetched items
-foreach ($items as $it) {
+// Pre-fill from complete sale items for current page
+foreach ($registryItems as $it) {
     $txId = $it['transaction_id'] ?? ('#' . $it['id']);
     $txKey = str_replace('#', '', $txId);
 
@@ -184,6 +253,7 @@ foreach ($items as $it) {
             <!-- Filter Form -->
             <form id="sales-items-filter-form" method="GET" action="sales_items.php" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end text-xs">
                 <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
+                <input type="hidden" name="per_page" value="<?= $perPage ?>">
 
                 <!-- Filter By Product -->
                 <div>
@@ -244,7 +314,13 @@ foreach ($items as $it) {
             </div>
 
             <div class="px-4 py-2.5 bg-white border-b border-slate-100 text-xs text-slate-600 flex items-center gap-1.5 font-medium">
-                <span>Records load in chunks of 80</span>
+                <span>Show per page : Show</span>
+                <select onchange="location.href=this.value" class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none cursor-pointer">
+                    <?php foreach ([10, 25, 50, 100] as $ppOpt): ?>
+                        <option value="<?= htmlspecialchars($buildSalesItemsUrl(['per_page' => $ppOpt, 'page' => 1])) ?>" <?= $perPage === $ppOpt ? 'selected' : '' ?>><?= $ppOpt ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <span>records</span>
             </div>
 
             <!-- Table Container -->
@@ -478,11 +554,11 @@ foreach ($items as $it) {
 
             <!-- ── 4. TABLE FOOTER & PAGINATION ────────────────────────── -->
             <div class="px-4 py-3 bg-white border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
-                <span id="sales-items-list-info" class="text-xs text-slate-500 font-medium" aria-live="polite"></span>
-                <button id="sales-items-load-more" type="button" hidden
-                    class="px-4 py-2 rounded-lg bg-[#c00000] text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50">
-                    Load more
-                </button>
+                <span class="text-xs text-slate-500 font-medium">
+                    Showing <?= $showingFrom ?> to <?= $showingTo ?> of <?= $totalItemsCount ?> line items
+                </span>
+
+                <?php renderSalesPagination($pageNum, $totalPages, $buildSalesItemsUrl); ?>
             </div>
         </div>
     </div>
@@ -931,30 +1007,8 @@ function renderSalesItemRow(item) {
 }
 
 document.getElementById('sales-items-filter-form')?.addEventListener('submit', () => {
-    window.clearLazyListCache('sales_items');
+    window.clearLazyListCache?.('sales_items');
 });
-
-const salesItemsLoader = window.initLazyList({
-    endpoint: 'api/list_sales_items.php',
-    cacheNamespace: 'sales_items',
-    userId: <?= (int) ($_SESSION['user']['id'] ?? 0) ?>,
-    tbodyId: 'sales-items-table',
-    infoId: 'sales-items-list-info',
-    buttonId: 'sales-items-load-more',
-    initialCount: <?= count($items) ?>,
-    total: <?= $totalItemsCount ?>,
-    hasMore: <?= $hasMoreItems ? 'true' : 'false' ?>,
-    params: <?= json_encode([
-        'branch' => $currentBranch,
-        'product' => $filterProduct,
-        'ref' => $filterRef,
-        'start_date' => $filterStartDate,
-        'end_date' => $filterEndDate,
-    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
-    renderRow: renderSalesItemRow,
-    onError: (error) => alert(`Could not load more sales items: ${error.message}`),
-});
-
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>
