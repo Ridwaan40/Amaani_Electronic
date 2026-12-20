@@ -6,7 +6,7 @@ if (PHP_SAPI !== 'cli') {
     exit;
 }
 
-require_once __DIR__ . '/../config/erp_mysqli.php';
+require_once __DIR__ . '/../config/db.php';
 
 $username = trim((string) ($argv[1] ?? ''));
 $fullName = trim((string) ($argv[2] ?? ''));
