@@ -1,14 +1,31 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
+require_once __DIR__ . '/includes/report_chrome.php';
+
+$pdo            = getDB();
+$currentBranch  = trim((string) ($_GET['branch'] ?? ($_SESSION['user']['branch'] ?? 'Boorama Branch')));
+if ($currentBranch === '') {
+    $currentBranch = 'Boorama Branch';
+}
 
 $isErp          = defined('DB_NAME') && DB_NAME === 'erp';
 $selectedCustId = intval($_GET['customer_id'] ?? 0);
-$searchQuery    = trim($_GET['q'] ?? '');
+$searchQuery    = trim((string) ($_GET['q'] ?? ''));
+$tableSearch    = trim((string) ($_GET['table_search'] ?? ''));
 $perPageRaw     = $_GET['per_page'] ?? '10';
 $perPage        = ($perPageRaw === 'all') ? 10000 : max(10, intval($perPageRaw));
 $page           = max(1, intval($_GET['page'] ?? 1));
 $sortCol        = $_GET['sort'] ?? 'balance';
 $sortDir        = (($_GET['dir'] ?? 'desc') === 'asc') ? 'ASC' : 'DESC';
+$isPrint        = (($_GET['print'] ?? '') === '1');
+$isExport       = (($_GET['export'] ?? '') === 'csv');
 
 $allowedSorts = [
     'name'    => 'c.name',
@@ -20,15 +37,6 @@ $orderExpr = ($allowedSorts[$sortCol] ?? ($isErp ? 'c.current_balance' : 'c.bala
 
 $balCol  = $isErp ? 'c.current_balance' : 'c.balance';
 $delCond = $isErp ? 'c.deleted_at IS NULL' : '1=1';
-
-// Customer selector list (customers with positive balance first, matching "-- All Customers with Balance --")
-$custOptionsStmt = $pdo->query("
-    SELECT c.id, c.name, COALESCE(c.phone, '') AS phone, {$balCol} AS balance
-    FROM customers c
-    WHERE {$delCond} AND {$balCol} > 0
-    ORDER BY {$balCol} DESC, c.name ASC
-");
-$customerOptions = $custOptionsStmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Build filtered query
 $where  = [$delCond];
@@ -52,6 +60,11 @@ if ($selectedCustId > 0) {
 } else {
     $where[] = "{$balCol} > 0";
 }
+if ($tableSearch !== '') {
+    $tkw = '%' . $tableSearch . '%';
+    $where[] = "(c.name LIKE ? OR COALESCE(c.phone, '') LIKE ? OR COALESCE(c.address, '') LIKE ? OR CAST({$balCol} AS CHAR) LIKE ?)";
+    array_push($params, $tkw, $tkw, $tkw, $tkw);
+}
 
 $joinSql = $isErp ? "LEFT JOIN branches b ON b.id = c.home_branch_id" : "";
 $fromSql = "FROM customers c {$joinSql}";
@@ -68,8 +81,25 @@ $selectSql = "SELECT c.id, c.code, c.name, COALESCE(c.phone, '0') AS phone, "
     . "COALESCE(c.address, 'Boorama') AS address, {$balCol} AS balance "
     . "{$fromSql} WHERE {$whereSql} ORDER BY {$orderExpr}";
 
+$userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
+
+$buildUrl = static function (array $overrides) use ($currentBranch, $selectedCustId, $searchQuery, $tableSearch, $perPageRaw, $sortCol, $sortDir, $page): string {
+    $q = array_merge([
+        'branch'       => $currentBranch,
+        'customer_id'  => $selectedCustId ?: '',
+        'q'            => $searchQuery,
+        'table_search' => $tableSearch,
+        'per_page'     => $perPageRaw,
+        'sort'         => $sortCol,
+        'dir'          => strtolower($sortDir),
+        'page'         => $page,
+    ], $overrides);
+    $q = array_filter($q, static fn($v) => $v !== '' && $v !== null && $v !== 0);
+    return 'customer_balance_report.php?' . http_build_query($q);
+};
+
 // Handle Excel/CSV download before rendering layout
-if (($_GET['export'] ?? '') === 'csv') {
+if ($isExport) {
     $exportStmt = $pdo->prepare($selectSql);
     $exportStmt->execute($params);
     $allCustomers = $exportStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -90,27 +120,59 @@ if (($_GET['export'] ?? '') === 'csv') {
     exit;
 }
 
+// Standalone printable A4 layout (matches expense_report.php / liability_report.php print sheet)
+if ($isPrint) {
+    $printStmt = $pdo->prepare($selectSql);
+    $printStmt->execute($params);
+    $allPrintRows = $printStmt->fetchAll(PDO::FETCH_ASSOC);
+    $printRows = [];
+    foreach ($allPrintRows as $r) {
+        $printRows[] = [
+            $r['name'],
+            $r['phone'] !== '' ? $r['phone'] : '0',
+            $r['address'] !== '' ? $r['address'] : 'Boorama',
+            '$' . number_format(floatval($r['balance']), 2),
+        ];
+    }
+    renderStandaloneReportPrintPage([
+        'page_title'   => 'Customer Balances Report',
+        'report_title' => 'CUSTOMER BALANCES REPORT',
+        'back_label'   => 'Back to Customer Balances',
+        'back_url'     => $buildUrl(['print' => null, 'page' => null]),
+        'start_date'   => '',
+        'end_date'     => '',
+        'user_display' => $userDisplay,
+        'columns'      => [
+            ['label' => 'Customer Name', 'width' => '40%', 'align' => 'text-left'],
+            ['label' => 'Phone',         'width' => '22%', 'align' => 'text-left'],
+            ['label' => 'Address',       'width' => '20%', 'align' => 'text-left'],
+            ['label' => 'Balance',       'width' => '18%', 'align' => 'text-left', 'bold' => true],
+        ],
+        'rows'         => $printRows,
+        'footer_cells' => [
+            ['colspan' => 3, 'align' => 'text-left', 'text' => 'Total:'],
+            ['colspan' => 1, 'align' => 'text-left', 'text' => '$' . number_format($totalBalance, 2)],
+        ],
+    ]);
+}
+
+// Customer selector list (customers with positive balance first, matching "-- All Customers with Balance --")
+$custOptionsStmt = $pdo->query("
+    SELECT c.id, c.name, COALESCE(c.phone, '') AS phone, {$balCol} AS balance
+    FROM customers c
+    WHERE {$delCond} AND {$balCol} > 0
+    ORDER BY {$balCol} DESC, c.name ASC
+");
+$customerOptions = $custOptionsStmt->fetchAll(PDO::FETCH_ASSOC);
+
+require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
 
 $page = 1;
 $initialStmt = $pdo->prepare($selectSql . ' LIMIT 80');
 $initialStmt->execute($params);
 $pagedRows = $initialStmt->fetchAll(PDO::FETCH_ASSOC);
-$userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
-
-$buildUrl = static function (array $overrides) use ($currentBranch, $selectedCustId, $searchQuery, $perPageRaw, $sortCol, $sortDir, $page): string {
-    $q = array_merge([
-        'branch'      => $currentBranch,
-        'customer_id' => $selectedCustId ?: '',
-        'q'           => $searchQuery,
-        'per_page'    => $perPageRaw,
-        'sort'        => $sortCol,
-        'dir'         => strtolower($sortDir),
-        'page'        => $page,
-    ], $overrides);
-    $q = array_filter($q, static fn($v) => $v !== '' && $v !== null && $v !== 0);
-    return 'customer_balance_report.php?' . http_build_query($q);
-};
+$printUrl  = $buildUrl(['print' => '1', 'page' => null]);
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -133,25 +195,25 @@ $buildUrl = static function (array $overrides) use ($currentBranch, $selectedCus
                     <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
                     <span>Reset</span>
                 </a>
-                <button type="button" onclick="window.print()"
-                        class="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold flex items-center gap-1 cursor-pointer">
+                <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank" onclick="return openCustomerBalancePrint(event)"
+                   class="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold flex items-center gap-1 cursor-pointer">
                     <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                     <span>Print</span>
-                </button>
+                </a>
                 <a href="<?= htmlspecialchars($buildUrl(['export' => 'csv', 'page' => null])) ?>"
                    class="px-3 py-1.5 rounded-lg border border-emerald-600/30 bg-white hover:bg-emerald-50 text-emerald-700 font-bold flex items-center gap-1">
                     <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
                     <span>Excel</span>
                 </a>
-                <button type="button" onclick="window.print()"
-                        class="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-bold flex items-center gap-1 cursor-pointer">
+                <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank" onclick="return openCustomerBalancePrint(event)"
+                   class="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-bold flex items-center gap-1 cursor-pointer">
                     <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
                     <span>PDF</span>
-                </button>
+                </a>
             </div>
         </div>
 
-        <form method="GET" class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end text-xs">
+        <form method="GET" id="customer-balance-filter-form" class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end text-xs">
             <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
             <input type="hidden" name="per_page" value="<?= htmlspecialchars($perPageRaw) ?>">
 
@@ -352,6 +414,30 @@ document.getElementById('live-balance-search')?.addEventListener('input', (event
         balanceReportList?.reset(params);
     }, 250);
 });
+
+function openCustomerBalancePrint(e) {
+    if (e) e.preventDefault();
+    const form = document.getElementById('customer-balance-filter-form');
+    const params = new URLSearchParams();
+    if (form) {
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            const val = String(v).trim();
+            if (val !== '' && !(k === 'customer_id' && val === '0')) {
+                params.set(k, val);
+            }
+        }
+    }
+    const tableSearchInput = document.getElementById('live-balance-search');
+    if (tableSearchInput && tableSearchInput.value.trim() !== '') {
+        params.set('table_search', tableSearchInput.value.trim());
+    }
+    params.set('sort', <?= json_encode($sortCol, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>);
+    params.set('dir', <?= json_encode(strtolower($sortDir), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>);
+    params.set('print', '1');
+    window.open('customer_balance_report.php?' + params.toString(), '_blank');
+    return false;
+}
 </script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

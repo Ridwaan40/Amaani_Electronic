@@ -1,16 +1,30 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
+require_once __DIR__ . '/includes/report_chrome.php';
 
-$startDate  = trim($_GET['start_date'] ?? '');
-$endDate    = trim($_GET['end_date'] ?? '');
+$pdo           = getDB();
+$currentBranch = trim((string) ($_GET['branch'] ?? ($_SESSION['user']['branch'] ?? 'Boorama Branch')));
+if ($currentBranch === '') {
+    $currentBranch = 'Boorama Branch';
+}
+
+$startDate  = trim((string) ($_GET['start_date'] ?? ''));
+$endDate    = trim((string) ($_GET['end_date'] ?? ''));
 if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
     [$startDate, $endDate] = [$endDate, $startDate];
 }
 $supplierId = intval($_GET['supplier_id'] ?? 0);
-$txFilter   = trim($_GET['transaction_type'] ?? '');
-$termFilter = trim($_GET['liability_term'] ?? '');
-$searchKey  = trim($_GET['search'] ?? '');
+$txFilter   = trim((string) ($_GET['transaction_type'] ?? ''));
+$termFilter = trim((string) ($_GET['liability_term'] ?? ''));
+$searchKey  = trim((string) ($_GET['search'] ?? ''));
+$isPrint    = (($_GET['print'] ?? '') === '1');
 $isErp      = defined('DB_NAME') && DB_NAME === 'erp';
 $hasFilters = ($startDate !== '' || $endDate !== '' || $supplierId > 0 || $txFilter !== '' || $termFilter !== '' || $searchKey !== '');
 
@@ -64,6 +78,58 @@ foreach ($rows as $r) {
 }
 $totalTransactions = count($rows);
 $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
+
+$baseParams = array_filter([
+    'branch'           => $currentBranch,
+    'start_date'       => $startDate !== '' ? $startDate : null,
+    'end_date'         => $endDate !== '' ? $endDate : null,
+    'supplier_id'      => $supplierId > 0 ? $supplierId : null,
+    'transaction_type' => $txFilter !== '' ? $txFilter : null,
+    'liability_term'   => $termFilter !== '' ? $termFilter : null,
+    'search'           => $searchKey !== '' ? $searchKey : null,
+]);
+$backUrl  = 'liability_report.php?' . http_build_query($baseParams);
+$printUrl = 'liability_report.php?' . http_build_query($baseParams + ['print' => '1']);
+
+if ($isPrint) {
+    $printRows = [];
+    foreach ($rows as $r) {
+        $printRows[] = [
+            date('d/m/Y', strtotime($r['payment_date'])),
+            $r['supplier_name'],
+            '$' . number_format(floatval($r['paid_amount']), 2),
+            $r['liability_term'] ?: 'Short Term Liability',
+            $r['transaction_type'] ?: 'Debit',
+            $r['description'] ?: '—',
+        ];
+    }
+    renderStandaloneReportPrintPage([
+        'page_title'   => 'Liabilities Report',
+        'report_title' => 'LIABILITIES REPORT',
+        'back_label'   => 'Back to Liability Report',
+        'back_url'     => $backUrl,
+        'start_date'   => $startDate,
+        'end_date'     => $endDate,
+        'user_display' => $userDisplay,
+        'columns'      => [
+            ['label' => 'Date',             'width' => '13%', 'align' => 'text-center'],
+            ['label' => 'Supplier',         'width' => '21%', 'align' => 'text-left'],
+            ['label' => 'Amount',           'width' => '14%', 'align' => 'text-left', 'bold' => true],
+            ['label' => 'Liability Type',   'width' => '18%', 'align' => 'text-center'],
+            ['label' => 'Transaction Type', 'width' => '15%', 'align' => 'text-center'],
+            ['label' => 'Description',      'width' => '19%', 'align' => 'text-left'],
+        ],
+        'rows'         => $printRows,
+        'footer_cells' => [
+            ['colspan' => 2, 'align' => 'text-right', 'text' => 'Total Liabilities:'],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($totalAmount, 2)],
+            ['colspan' => 3, 'text' => ''],
+        ],
+    ]);
+}
+
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -74,10 +140,11 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
             <p class="text-[11px] text-slate-500 font-medium">Manage Your Liability Transactions</p>
         </div>
         <div class="flex items-center gap-2">
-            <button type="button" onclick="window.print()" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs flex items-center gap-1.5 cursor-pointer">
+            <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank" onclick="return openLiabilityPrint(event)"
+               class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs flex items-center gap-1.5 cursor-pointer">
                 <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                 <span>Print Report</span>
-            </button>
+            </a>
             <a href="liabilities.php?branch=<?= urlencode($currentBranch) ?>" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs flex items-center gap-1.5">
                 <i data-lucide="scale" class="w-3.5 h-3.5 text-slate-500"></i>
                 <span>Liability List</span>
@@ -260,5 +327,25 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
 
     </div>
 </main>
+
+<script>
+function openLiabilityPrint(e) {
+    if (e) e.preventDefault();
+    const form = document.getElementById('liability-filter-box');
+    const params = new URLSearchParams();
+    if (form) {
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            const val = String(v).trim();
+            if (val !== '' && !(k === 'supplier_id' && val === '0')) {
+                params.set(k, val);
+            }
+        }
+    }
+    params.set('print', '1');
+    window.open('liability_report.php?' + params.toString(), '_blank');
+    return false;
+}
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

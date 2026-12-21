@@ -1,22 +1,32 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
 require_once __DIR__ . '/includes/report_chrome.php';
 
-$startDate  = trim($_GET['start_date'] ?? '');
-$endDate    = trim($_GET['end_date'] ?? '');
+$pdo           = getDB();
+$currentBranch = trim((string) ($_GET['branch'] ?? ($_SESSION['user']['branch'] ?? 'Boorama Branch')));
+if ($currentBranch === '') {
+    $currentBranch = 'Boorama Branch';
+}
+
+$startDate  = trim((string) ($_GET['start_date'] ?? ''));
+$endDate    = trim((string) ($_GET['end_date'] ?? ''));
 if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
     [$startDate, $endDate] = [$endDate, $startDate];
 }
 $customerId = intval($_GET['customer_id'] ?? 0);
-$purpose    = trim($_GET['purpose'] ?? '');
+$purpose    = trim((string) ($_GET['purpose'] ?? ''));
 $pmId       = intval($_GET['payment_method_id'] ?? 0);
-$searchKey  = trim($_GET['search'] ?? '');
+$searchKey  = trim((string) ($_GET['search'] ?? ''));
+$isPrint    = (($_GET['print'] ?? '') === '1');
 $isErp      = defined('DB_NAME') && DB_NAME === 'erp';
 $hasFilters = ($startDate !== '' || $endDate !== '' || $customerId > 0 || $purpose !== '' || $pmId > 0 || $searchKey !== '');
-
-$customersList = $pdo->query("SELECT id, name FROM customers " . ($isErp ? "WHERE deleted_at IS NULL " : "") . "ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
-$methodsList   = $isErp ? $pdo->query("SELECT id, name FROM payment_methods ORDER BY sort_order ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC) : [];
 
 $rows = [];
 $totalCollected = 0.00;
@@ -114,6 +124,59 @@ foreach ($rows as $r) {
 }
 $totalTransactions = count($rows);
 $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
+
+$baseParams = array_filter([
+    'branch'            => $currentBranch,
+    'start_date'        => $startDate !== '' ? $startDate : null,
+    'end_date'          => $endDate !== '' ? $endDate : null,
+    'customer_id'       => $customerId > 0 ? $customerId : null,
+    'purpose'           => $purpose !== '' ? $purpose : null,
+    'payment_method_id' => $pmId > 0 ? $pmId : null,
+    'search'            => $searchKey !== '' ? $searchKey : null,
+]);
+$backUrl  = 'payment_report.php?' . http_build_query($baseParams);
+$printUrl = 'payment_report.php?' . http_build_query($baseParams + ['print' => '1']);
+
+if ($isPrint) {
+    $printRows = [];
+    foreach ($rows as $r) {
+        $printRows[] = [
+            date('d/m/Y', strtotime($r['tx_date'])),
+            $r['customer_name'],
+            $r['customer_phone'] ?: '—',
+            '$' . number_format(floatval($r['amount']), 2),
+            $r['transaction_type'] . ' (' . $r['payment_method'] . ')',
+        ];
+    }
+    renderStandaloneReportPrintPage([
+        'page_title'   => 'Payment Report',
+        'report_title' => 'PAYMENT REPORT',
+        'back_label'   => 'Back to Payment Report',
+        'back_url'     => $backUrl,
+        'start_date'   => $startDate,
+        'end_date'     => $endDate,
+        'user_display' => $userDisplay,
+        'columns'      => [
+            ['label' => 'Date',             'width' => '12%', 'align' => 'text-center'],
+            ['label' => 'Customer',         'width' => '24%', 'align' => 'text-left'],
+            ['label' => 'Phone',            'width' => '14%', 'align' => 'text-center'],
+            ['label' => 'Amount',           'width' => '16%', 'align' => 'text-left', 'bold' => true],
+            ['label' => 'Transaction Type', 'width' => '34%', 'align' => 'text-center'],
+        ],
+        'rows'         => $printRows,
+        'footer_cells' => [
+            ['colspan' => 3, 'align' => 'text-right', 'text' => 'Total Amount:'],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($totalCollected, 2)],
+            ['colspan' => 1, 'text' => ''],
+        ],
+    ]);
+}
+
+$customersList = $pdo->query("SELECT id, name FROM customers " . ($isErp ? "WHERE deleted_at IS NULL " : "") . "ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+$methodsList   = $isErp ? $pdo->query("SELECT id, name FROM payment_methods ORDER BY sort_order ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC) : [];
+
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -123,10 +186,10 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
             <p class="text-[11px] text-slate-500 font-medium">Manage Your Credit Transactions</p>
         </div>
         <div class="flex items-center gap-2">
-            <button type="button" onclick="window.print()" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs flex items-center gap-1.5 cursor-pointer">
+            <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank" onclick="return openPaymentPrint(event)" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs flex items-center gap-1.5 cursor-pointer">
                 <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                 <span>Print Report</span>
-            </button>
+            </a>
             <a href="payments.php?branch=<?= urlencode($currentBranch) ?>" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs flex items-center gap-1.5">
                 <i data-lucide="credit-card" class="w-3.5 h-3.5 text-slate-500"></i>
                 <span>Payments List</span>
@@ -258,5 +321,25 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
         <?php renderReportFooterStrip($userDisplay); ?>
     </div>
 </main>
+
+<script>
+function openPaymentPrint(e) {
+    if (e) e.preventDefault();
+    const form = document.getElementById('payment-filter-box');
+    const params = new URLSearchParams();
+    if (form) {
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            const val = String(v).trim();
+            if (val !== '' && !((k === 'customer_id' || k === 'payment_method_id') && val === '0')) {
+                params.set(k, val);
+            }
+        }
+    }
+    params.set('print', '1');
+    window.open('payment_report.php?' + params.toString(), '_blank');
+    return false;
+}
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

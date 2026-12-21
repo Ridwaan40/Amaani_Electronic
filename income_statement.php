@@ -1,6 +1,19 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
+
+$pdo           = getDB();
+$currentBranch = trim((string) ($_GET['branch'] ?? ($_SESSION['user']['branch'] ?? 'Boorama Branch')));
+if ($currentBranch === '') {
+    $currentBranch = 'Boorama Branch';
+}
+$isPrint = (($_GET['print'] ?? '') === '1');
 
 /**
  * Normalize raw payment method labels into the 7 canonical report channels.
@@ -68,7 +81,7 @@ $maxAvailableDate = $boundsRow['max_d'] ?: date('Y-m-d');
 // ── 2. Read filter parameters (empty on initial visit) ──────────────────────
 $startDate  = trim($_GET['start_date'] ?? '');
 $endDate    = trim($_GET['end_date']   ?? '');
-$isFiltered = ($startDate !== '' || $endDate !== '' || isset($_GET['filter']));
+$isFiltered = ($startDate !== '' || $endDate !== '' || isset($_GET['filter']) || $isPrint);
 
 if ($isFiltered) {
     if ($startDate === '' && $endDate !== '') $startDate = $endDate;
@@ -557,7 +570,194 @@ $paymentBreakdownCards = [
     ['title' => 'Credit Collections',     'icon' => 'hand-coins',    'color' => 'text-sky-600',    'iconColor' => 'text-sky-600',    'data' => $collectionChannels],
 ];
 
-$currentUserName = $_SESSION['user']['name'] ?? 'Ridwaan';
+$currentUserName = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
+
+$baseParams = array_filter([
+    'branch'     => $currentBranch,
+    'filter'     => '1',
+    'start_date' => $startDate !== '' ? $startDate : null,
+    'end_date'   => $endDate !== '' ? $endDate : null,
+]);
+$backUrl  = 'income_statement.php?' . http_build_query($baseParams);
+$printUrl = 'income_statement.php?' . http_build_query($baseParams + ['print' => '1']);
+
+if ($isPrint) {
+    $netSign = $netIncome < 0 ? '-$' . number_format(abs($netIncome), 2) : '$' . number_format($netIncome, 2);
+    ?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Income Statement Report | AMAANI ELECTRONICS</title>
+    <style>
+        @page { size: A4 portrait; margin: 12mm; }
+        * { box-sizing: border-box; }
+        body {
+            font-family: 'Segoe UI', Arial, sans-serif;
+            background: #f1f5f9;
+            color: #111827;
+            margin: 0;
+            padding: 20px 14px;
+            font-size: 11px;
+            line-height: 1.4;
+        }
+        .no-print-bar {
+            max-width: 820px;
+            margin: 0 auto 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 8px 16px;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: 700;
+            text-decoration: none;
+            cursor: pointer;
+            border: 1px solid #d1d5db;
+            background: #ffffff;
+            color: #374151;
+        }
+        .btn-print { background: #059669; border-color: #059669; color: #ffffff; }
+        .sheet {
+            max-width: 820px;
+            min-height: 1040px;
+            margin: 0 auto;
+            background: #ffffff;
+            padding: 28px 34px 22px;
+            border: 1px solid #e2e8f0;
+            border-radius: 10px;
+            box-shadow: 0 10px 25px rgba(15, 23, 42, 0.08);
+            display: flex;
+            flex-direction: column;
+        }
+        .header-block { text-align: center; padding-bottom: 10px; border-bottom: 2px solid #dc2626; }
+        .brand-title { margin: 0; font-size: 20px; font-weight: 900; color: #dc2626; text-transform: uppercase; }
+        .brand-tagline { margin: 4px 0; font-size: 11px; font-style: italic; color: #374151; }
+        .brand-contact { margin: 0; font-size: 10.5px; color: #4b5563; font-weight: 600; }
+        .zaad { color: #059669; font-weight: 800; }
+        .edahab { color: #d97706; font-weight: 800; }
+        .doc-title { text-align: center; margin: 14px 0 14px; font-size: 13.5px; font-weight: 900; color: #dc2626; text-transform: uppercase; }
+        table.is-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+        table.is-table th, table.is-table td { border: 1px solid #cbd5e1; padding: 7px 10px; }
+        table.is-table thead th {
+            background: #f8fafc;
+            color: #dc2626;
+            font-weight: 800;
+            text-align: center;
+            border-bottom: 2px solid #dc2626;
+        }
+        .sec-head td { background: #f8fafc; font-weight: 800; color: #111827; text-transform: uppercase; font-size: 10.5px; }
+        .row-muted td { background: #f8fafc; }
+        .row-sky td { background: #e0f2fe; font-weight: 800; }
+        .row-amber td { background: #fef9c3; font-weight: 700; }
+        .row-green td { background: #ecfdf5; font-weight: 800; }
+        .row-net td {
+            border-top: 2px solid <?= $netIncome >= 0 ? '#059669' : '#dc2626' ?>;
+            border-bottom: 2px solid <?= $netIncome >= 0 ? '#059669' : '#dc2626' ?>;
+            background: <?= $netIncome >= 0 ? '#f0fdf4' : '#fef2f2' ?>;
+            font-weight: 900;
+            font-size: 12px;
+        }
+        .amt { text-align: left; font-family: Consolas, monospace; width: 22%; }
+        .footer-strip {
+            margin-top: auto;
+            padding-top: 8px;
+            border-top: 1px solid #cbd5e1;
+            display: flex;
+            justify-content: space-between;
+            font-size: 9px;
+            color: #6b7280;
+        }
+        .footer-brand { color: #dc2626; font-weight: 900; }
+        @media print {
+            body { background: #ffffff; padding: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .no-print-bar { display: none !important; }
+            .sheet { border: none; border-radius: 0; box-shadow: none; padding: 0; max-width: 100%; width: 100%; min-height: 271mm; }
+        }
+    </style>
+</head>
+<body>
+    <div class="no-print-bar">
+        <a href="<?= htmlspecialchars($backUrl) ?>" class="btn">&larr; Back to Income Statement</a>
+        <button type="button" onclick="window.print()" class="btn btn-print">&#128424; Print Report</button>
+    </div>
+    <div class="sheet">
+        <div class="header-block">
+            <h1 class="brand-title">AMAANI ELECTRONICS</h1>
+            <p class="brand-tagline">Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</p>
+            <p class="brand-contact">&#128222; Tel: 634547497 / 0634515815 &nbsp;|&nbsp; <span class="zaad">ZAAD: 509900</span> &nbsp;|&nbsp; <span class="edahab">eDahab: 721118</span></p>
+        </div>
+        <h2 class="doc-title">INCOME STATEMENT REPORT</h2>
+
+        <table class="is-table">
+            <thead>
+                <tr>
+                    <th style="width:56%;">Category</th>
+                    <th style="width:22%;">Income / Revenue</th>
+                    <th style="width:22%;">Cost &amp; Expense</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>Report Period</td>
+                    <td colspan="2" style="text-align:center; font-weight:600;"><?= htmlspecialchars($startDate) ?> &mdash; <?= htmlspecialchars($endDate) ?></td>
+                </tr>
+
+                <tr class="sec-head"><td colspan="3">1. OPERATING REVENUE</td></tr>
+                <tr><td>Total Sales Revenue (Product Sales)</td><td class="amt">$<?= number_format($salesRevenue, 2) ?></td><td class="amt"></td></tr>
+                <tr><td>Repair Service Revenue (Labor / Service)</td><td class="amt">$<?= number_format($repairServiceRevenue, 2) ?></td><td class="amt"></td></tr>
+                <tr class="row-muted"><td>Repair Spare Parts Revenue</td><td class="amt">$<?= number_format($repairPartsRevenue, 2) ?></td><td class="amt"></td></tr>
+                <tr><td>&bull; Total Repairing Revenue</td><td class="amt">$<?= number_format($totalRepairRevenue, 2) ?></td><td class="amt"></td></tr>
+                <tr class="row-sky"><td>TOTAL GROSS REVENUE (Sales + Repairing)</td><td class="amt">$<?= number_format($grossRevenue, 2) ?></td><td class="amt"></td></tr>
+
+                <tr class="sec-head"><td colspan="3">2. DISCOUNTS</td></tr>
+                <tr><td>Sales Discounts</td><td class="amt">$<?= number_format($salesDiscounts, 2) ?></td><td class="amt"></td></tr>
+                <tr><td>Repairing Discounts</td><td class="amt">$<?= number_format($repairDiscounts, 2) ?></td><td class="amt"></td></tr>
+                <tr class="row-amber"><td>Total Discounts</td><td class="amt">$<?= number_format($totalDiscounts, 2) ?></td><td class="amt"></td></tr>
+                <tr><td><strong>NET OPERATING REVENUE (Total Revenue - Discounts)</strong></td><td class="amt"><strong>$<?= number_format($netOperatingRev, 2) ?></strong></td><td class="amt"></td></tr>
+
+                <tr class="sec-head"><td colspan="3">3. COST OF GOODS SOLD (COGS)</td></tr>
+                <tr><td>Sales Products COGS (Purchase Cost of Goods Sold)</td><td class="amt"></td><td class="amt">$<?= number_format($salesCogs, 2) ?></td></tr>
+                <tr><td>Repairing Spare Parts COGS (Inventory Cost of Used Parts)</td><td class="amt"></td><td class="amt">$<?= number_format($repairPartsCogs, 2) ?></td></tr>
+                <tr><td>&bull; Total Cost Of Goods Sold (COGS)</td><td class="amt"></td><td class="amt"><strong>$<?= number_format($totalCogs, 2) ?></strong></td></tr>
+                <tr class="row-green"><td>GROSS PROFIT (Net Revenue - Total COGS)</td><td class="amt">$<?= number_format($grossProfit, 2) ?></td><td class="amt"></td></tr>
+
+                <tr class="sec-head"><td colspan="3">4. OPERATING EXPENSES</td></tr>
+                <tr><td>Total Operating Expenses</td><td class="amt"></td><td class="amt">$<?= number_format($operatingExpenses, 2) ?></td></tr>
+
+                <tr class="row-net">
+                    <td>NET INCOME (Gross Profit - Total Expenses)</td>
+                    <td colspan="2" class="amt">
+                        <?= htmlspecialchars($netSign) ?>
+                        <span style="margin-left:8px; font-size:10px; color:<?= $netIncome >= 0 ? '#059669' : '#dc2626' ?>;">
+                            <?= $netIncome >= 0 ? 'PROFIT' : 'LOSS' ?>
+                        </span>
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+
+        <div class="footer-strip">
+            <div><span class="footer-brand">AMAANI ELECTRONICS</span> &bull; <em>Hoyga Qalabka Elektaroonigga ah &amp; Qalabka Casriga ah</em></div>
+            <div>Tel: 634547497 / 0634515815 &nbsp;|&nbsp; <span class="zaad">ZAAD: 509900</span> &nbsp;|&nbsp; <span class="edahab">eDahab: 721118</span></div>
+            <div>Generated: <?= date('d/m/Y h:i A') ?> &bull; User: <?= htmlspecialchars($currentUserName) ?></div>
+        </div>
+    </div>
+</body>
+</html>
+<?php
+    exit;
+}
+
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 ?>
 
 <style>
@@ -627,24 +827,26 @@ $currentUserName = $_SESSION['user']['name'] ?? 'Ridwaan';
                     <i data-lucide="filter" class="w-3.5 h-3.5"></i>
                     <span>Filter</span>
                 </button>
-                <button type="button"
-                        onclick="printIncomeReport()"
+                <a href="<?= htmlspecialchars($printUrl) ?>"
+                        target="_blank"
+                        onclick="return printIncomeReport(event)"
                         class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#22c55e] hover:bg-green-600 text-white text-xs font-bold shadow-xs transition-all active:scale-95 cursor-pointer">
                     <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                     <span>Print</span>
-                </button>
+                </a>
                 <button type="button"
                         onclick="exportIncomeExcel()"
                         class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#15803d] hover:bg-emerald-800 text-white text-xs font-bold shadow-xs transition-all active:scale-95 cursor-pointer">
                     <i data-lucide="table" class="w-3.5 h-3.5"></i>
                     <span>Excel</span>
                 </button>
-                <button type="button"
-                        onclick="printIncomeReport()"
+                <a href="<?= htmlspecialchars($printUrl) ?>"
+                        target="_blank"
+                        onclick="return printIncomeReport(event)"
                         class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#dc2626] hover:bg-red-700 text-white text-xs font-bold shadow-xs transition-all active:scale-95 cursor-pointer">
                     <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
                     <span>PDF</span>
-                </button>
+                </a>
             </div>
         </form>
 
@@ -1110,13 +1312,23 @@ $currentUserName = $_SESSION['user']['name'] ?? 'Ridwaan';
 </main>
 
 <script>
-function printIncomeReport() {
-    const reportEl = document.getElementById('income-statement-printable');
-    if (!reportEl) {
-        alert('Please choose Start Date and End Date and click Filter first.');
-        return;
+function printIncomeReport(e) {
+    if (e) e.preventDefault();
+    const form = document.getElementById('income-filter-form');
+    const params = new URLSearchParams();
+    if (form) {
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            const val = String(v).trim();
+            if (val !== '') {
+                params.set(k, val);
+            }
+        }
     }
-    window.print();
+    params.set('filter', '1');
+    params.set('print', '1');
+    window.open('income_statement.php?' + params.toString(), '_blank');
+    return false;
 }
 
 function exportIncomeExcel() {

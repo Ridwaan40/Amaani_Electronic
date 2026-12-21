@@ -1,23 +1,31 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
+require_once __DIR__ . '/includes/report_chrome.php';
+
+$pdo           = getDB();
+$currentBranch = trim((string) ($_GET['branch'] ?? ($_SESSION['user']['branch'] ?? 'Boorama Branch')));
+if ($currentBranch === '') {
+    $currentBranch = 'Boorama Branch';
+}
 
 $isErp      = defined('DB_NAME') && DB_NAME === 'erp';
 $customerId = intval($_GET['customer_id'] ?? 0);
 $categoryId = intval($_GET['category_id'] ?? 0);
-$settlement = trim($_GET['settlement'] ?? '');
-$deptFilter = trim($_GET['dept'] ?? 'All Branches');
-$startDate  = trim($_GET['start_date'] ?? date('Y-m-01'));
-$endDate    = trim($_GET['end_date'] ?? date('Y-m-d'));
+$settlement = trim((string) ($_GET['settlement'] ?? ''));
+$deptFilter = trim((string) ($_GET['dept'] ?? 'All Branches'));
+$startDate  = trim((string) ($_GET['start_date'] ?? date('Y-m-01')));
+$endDate    = trim((string) ($_GET['end_date'] ?? date('Y-m-d')));
 if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
     [$startDate, $endDate] = [$endDate, $startDate];
 }
-
-$customersList  = $pdo->query("SELECT id, name FROM customers " . ($isErp ? "WHERE deleted_at IS NULL " : "") . "ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
-$categoriesList = $pdo->query("SELECT id, name FROM categories ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
-$branchesList   = $pdo->query("SELECT name FROM branches ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
-if (empty($branchesList)) {
-    $branchesList = ['Boorama Branch'];
-}
+$isPrint = (($_GET['print'] ?? '') === '1');
 
 $rows = [];
 $totalTrades     = 0;
@@ -135,9 +143,9 @@ if (($_GET['export'] ?? '') === 'csv') {
     exit;
 }
 
-require_once __DIR__ . '/includes/sidebar.php';
+$userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
 
-$exportUrl = 'exchange_report.php?' . http_build_query(array_filter([
+$baseParams = array_filter([
     'branch'      => $currentBranch,
     'customer_id' => $customerId ?: null,
     'category_id' => $categoryId ?: null,
@@ -145,8 +153,75 @@ $exportUrl = 'exchange_report.php?' . http_build_query(array_filter([
     'dept'        => $deptFilter !== 'All Branches' ? $deptFilter : null,
     'start_date'  => $startDate,
     'end_date'    => $endDate,
-    'export'      => 'csv',
-]));
+]);
+$backUrl   = 'exchange_report.php?' . http_build_query($baseParams);
+$printUrl  = 'exchange_report.php?' . http_build_query($baseParams + ['print' => '1']);
+$exportUrl = 'exchange_report.php?' . http_build_query($baseParams + ['export' => 'csv']);
+
+if ($isPrint) {
+    $printRows = [];
+    foreach ($rows as $idx => $r) {
+        $printRows[] = [
+            $idx + 1,
+            $r['exchange_no'],
+            date('d/m/Y', strtotime($r['exchange_date'])),
+            $r['customer_name'],
+            $r['old_device_name'],
+            '$' . number_format(floatval($r['old_value']), 2),
+            '$' . number_format(floatval($r['resale_price']), 2),
+            $r['new_product_name'],
+            '$' . number_format(floatval($r['new_product_price']), 2),
+            ucwords(str_replace('_', ' ', $r['settlement'])),
+            '$' . number_format(floatval($r['paid_cash']), 2),
+        ];
+    }
+    renderStandaloneReportPrintPage([
+        'page_title'   => 'Product Exchanges & Trade-In Report',
+        'report_title' => 'PRODUCT EXCHANGES & TRADE-IN REPORT',
+        'back_label'   => 'Back to Exchange Report',
+        'back_url'     => $backUrl,
+        'start_date'   => $startDate,
+        'end_date'     => $endDate,
+        'user_display' => $userDisplay,
+        'compact'      => true,
+        'header_bg'    => '#f8fafc',
+        'header_color' => '#dc2626',
+        'border_color' => '#cbd5e1',
+        'columns'      => [
+            ['label' => '#',                  'align' => 'text-center'],
+            ['label' => 'Exchange No',        'align' => 'text-left', 'bold' => true],
+            ['label' => 'Date',               'align' => 'text-center'],
+            ['label' => 'Customer',           'align' => 'text-left'],
+            ['label' => 'Traded Old Device',  'align' => 'text-left'],
+            ['label' => 'Old Valuation',      'align' => 'text-right'],
+            ['label' => 'Resale Price',       'align' => 'text-right'],
+            ['label' => 'New Product Issued', 'align' => 'text-left'],
+            ['label' => 'New Price',          'align' => 'text-right'],
+            ['label' => 'Settlement Type',    'align' => 'text-center'],
+            ['label' => 'Paid Cash',          'align' => 'text-right', 'bold' => true],
+        ],
+        'rows'         => $printRows,
+        'footer_cells' => [
+            ['colspan' => 5, 'align' => 'text-right', 'text' => 'Totals:'],
+            ['colspan' => 1, 'align' => 'text-right', 'text' => '$' . number_format($sumOldVal, 2)],
+            ['colspan' => 1, 'align' => 'text-right', 'text' => '$' . number_format($sumResalePrice, 2)],
+            ['colspan' => 1, 'text' => ''],
+            ['colspan' => 1, 'align' => 'text-right', 'text' => '$' . number_format($sumNewPrice, 2)],
+            ['colspan' => 1, 'text' => ''],
+            ['colspan' => 1, 'align' => 'text-right', 'text' => '$' . number_format($sumCollected, 2)],
+        ],
+    ]);
+}
+
+$customersList  = $pdo->query("SELECT id, name FROM customers " . ($isErp ? "WHERE deleted_at IS NULL " : "") . "ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+$categoriesList = $pdo->query("SELECT id, name FROM categories ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+$branchesList   = $pdo->query("SELECT name FROM branches ORDER BY name ASC")->fetchAll(PDO::FETCH_COLUMN);
+if (empty($branchesList)) {
+    $branchesList = ['Boorama Branch'];
+}
+
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -166,7 +241,7 @@ $exportUrl = 'exchange_report.php?' . http_build_query(array_filter([
     </div>
 
     <!-- Filter Card matching Screenshot 9 -->
-    <form method="GET" class="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 space-y-3 text-xs no-print">
+    <form method="GET" id="exchange-filter-form" class="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 space-y-3 text-xs no-print">
         <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <div>
@@ -220,10 +295,10 @@ $exportUrl = 'exchange_report.php?' . http_build_query(array_filter([
                     <i data-lucide="search" class="w-3.5 h-3.5"></i>
                     <span>Generate Report</span>
                 </button>
-                <button type="button" onclick="window.print()" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold flex items-center gap-1.5 cursor-pointer">
+                <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank" onclick="return openExchangeReportPrint(event)" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold flex items-center gap-1.5 cursor-pointer">
                     <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                     <span>Print</span>
-                </button>
+                </a>
                 <a href="<?= htmlspecialchars($exportUrl) ?>" class="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold flex items-center gap-1.5">
                     <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
                     <span>Excel</span>
@@ -330,5 +405,25 @@ $exportUrl = 'exchange_report.php?' . http_build_query(array_filter([
         </div>
     </div>
 </main>
+
+<script>
+function openExchangeReportPrint(e) {
+    if (e) e.preventDefault();
+    const form = document.getElementById('exchange-filter-form');
+    const params = new URLSearchParams();
+    if (form) {
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            const val = String(v).trim();
+            if (val !== '' && !((k === 'customer_id' || k === 'category_id') && val === '0')) {
+                params.set(k, val);
+            }
+        }
+    }
+    params.set('print', '1');
+    window.open('exchange_report.php?' + params.toString(), '_blank');
+    return false;
+}
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

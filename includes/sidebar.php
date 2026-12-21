@@ -620,6 +620,7 @@ $isSalesTransOpen = in_array($currentPage, ['create_sales.php', 'sales_items.php
             'inventory_report.php',
             'purchase_report.php',
             'exchange_report.php',
+            'balance_sheet.php',
             'income_statement.php',
             'bank_statements.php',
         ]);
@@ -637,7 +638,7 @@ $isSalesTransOpen = in_array($currentPage, ['create_sales.php', 'sales_items.php
             ['label' => 'Inventory Report', 'href' => 'inventory_report.php?branch=' . urlencode($currentBranch), 'page' => 'inventory_report.php'],
             ['label' => 'Purchase Report', 'href' => 'purchase_report.php?branch=' . urlencode($currentBranch), 'page' => 'purchase_report.php'],
             ['label' => 'Exchange Report', 'href' => 'exchange_report.php?branch=' . urlencode($currentBranch), 'page' => 'exchange_report.php'],
-            ['label' => 'Balance Sheet', 'href' => '#balance-sheet', 'page' => ''],
+            ['label' => 'Balance Sheet', 'href' => 'balance_sheet.php?branch=' . urlencode($currentBranch), 'page' => 'balance_sheet.php'],
             ['label' => 'Income Statement', 'href' => 'income_statement.php?branch=' . urlencode($currentBranch), 'page' => 'income_statement.php'],
             ['label' => 'Bank Statement Report', 'href' => 'bank_statements.php?branch=' . urlencode($currentBranch), 'page' => 'bank_statements.php'],
             ['label' => 'Finance Activity Report', 'href' => '#finance-activity-report', 'page' => ''],

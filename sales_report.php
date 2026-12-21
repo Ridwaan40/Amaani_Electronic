@@ -1,9 +1,26 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
+require_once __DIR__ . '/includes/report_chrome.php';
 
-$startDate = $_GET['start_date'] ?? date('Y-m-d', strtotime('-30 days'));
-$endDate   = $_GET['end_date'] ?? date('Y-m-d');
+$pdo           = getDB();
+$currentBranch = trim((string) ($_GET['branch'] ?? ($_SESSION['user']['branch'] ?? 'Boorama Branch')));
+if ($currentBranch === '') {
+    $currentBranch = 'Boorama Branch';
+}
+
+$startDate = trim((string) ($_GET['start_date'] ?? date('Y-m-d', strtotime('-30 days'))));
+$endDate   = trim((string) ($_GET['end_date'] ?? date('Y-m-d')));
+if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
+    [$startDate, $endDate] = [$endDate, $startDate];
+}
+$isPrint = (($_GET['print'] ?? '') === '1');
 
 if (defined('DB_NAME') && DB_NAME === 'erp') {
     $branchCond = ($currentBranch === 'All Branches') ? '1=1' : 'b.name = ' . $pdo->quote($currentBranch);
@@ -116,6 +133,74 @@ usort($summaryList, function($a, $b) { return $b['revenue'] <=> $a['revenue']; }
 
 $totalProducts   = count($summaryList);
 $overallMargin   = $totalRevenue > 0 ? ($totalProfit / $totalRevenue) * 100 : 0;
+$userDisplay     = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
+
+$baseParams = [
+    'branch'     => $currentBranch,
+    'start_date' => $startDate,
+    'end_date'   => $endDate,
+];
+$backUrl  = 'sales_report.php?' . http_build_query($baseParams);
+$printUrl = 'sales_report.php?' . http_build_query($baseParams + ['print' => '1']);
+
+if ($isPrint) {
+    $printRows = [];
+    foreach ($summaryList as $idx => $s) {
+        $avgSold = $s['qty'] > 0 ? $s['sum_sold'] / $s['qty'] : 0;
+        $avgPrev = $s['qty'] > 0 ? $s['sum_prev'] / $s['qty'] : 0;
+        $avgLast = $s['qty'] > 0 ? $s['sum_last'] / $s['qty'] : 0;
+        $margin  = $s['revenue'] > 0 ? ($s['profit'] / $s['revenue']) * 100 : 0;
+        $printRows[] = [
+            $idx + 1,
+            $s['product_name'],
+            $s['unit'],
+            $s['qty'],
+            '$' . number_format($avgSold, 2),
+            '$' . number_format($avgPrev, 2),
+            '$' . number_format($avgLast, 2),
+            '$' . number_format($s['revenue'], 2),
+            '$' . number_format($s['profit'], 2),
+            ['html' => '<span class="badge-margin">' . number_format($margin, 2) . '%</span>'],
+            $s['count'],
+        ];
+    }
+    renderStandaloneReportPrintPage([
+        'page_title'   => 'Sales Summary Report',
+        'report_title' => 'SALES SUMMARY REPORT',
+        'subtitle'     => 'From ' . date('M j, Y', strtotime($startDate)) . ' to ' . date('M j, Y', strtotime($endDate)),
+        'back_label'   => 'Back to Sales Report',
+        'back_url'     => $backUrl,
+        'start_date'   => $startDate,
+        'end_date'     => $endDate,
+        'user_display' => $userDisplay,
+        'compact'      => true,
+        'empty_text'   => 'No sales summary data for this period.',
+        'columns'      => [
+            ['label' => '#',                  'align' => 'text-center'],
+            ['label' => 'Product',            'align' => 'text-left', 'bold' => true],
+            ['label' => 'Unit',               'align' => 'text-center'],
+            ['label' => 'Quantity',           'align' => 'text-center'],
+            ['label' => 'Avg Sold Price',     'align' => 'text-left'],
+            ['label' => 'Avg Previous Price', 'align' => 'text-left'],
+            ['label' => 'Avg Last Price',     'align' => 'text-left', 'color' => '#2563eb'],
+            ['label' => 'Total Revenue',      'align' => 'text-left', 'bold' => true],
+            ['label' => 'Total Profit',       'align' => 'text-left', 'bold' => true, 'color' => '#059669'],
+            ['label' => 'Profit Margin',      'align' => 'text-left'],
+            ['label' => 'Sales Count',        'align' => 'text-left'],
+        ],
+        'rows'         => $printRows,
+        'footer_cells' => [
+            ['colspan' => 7, 'align' => 'text-right', 'text' => 'Grand Totals:'],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($totalRevenue, 2)],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($totalProfit, 2), 'style' => 'color:#059669;'],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => number_format($overallMargin, 2) . '%'],
+            ['colspan' => 1, 'text' => ''],
+        ],
+    ]);
+}
+
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 
 // Top 5 for Charts
 $top5 = array_slice($summaryList, 0, 5);
@@ -133,7 +218,7 @@ $chartProfit  = array_map(fn($x) => round($x['profit'], 2), $top5);
             <p class="text-xs text-slate-400 font-medium">Manage Your Inventory Sales Report</p>
         </div>
 
-        <form method="GET" class="flex flex-wrap items-center gap-2 text-xs">
+        <form method="GET" id="sales-report-filter-form" class="flex flex-wrap items-center gap-2 text-xs">
             <input type="hidden" name="branch" value="<?= htmlspecialchars($currentBranch) ?>">
             <input type="date" name="start_date" value="<?= htmlspecialchars($startDate) ?>" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-white font-bold text-slate-700 outline-none focus:border-[#c00000]">
             <span class="text-slate-400 font-bold">to</span>
@@ -142,10 +227,10 @@ $chartProfit  = array_map(fn($x) => round($x['profit'], 2), $top5);
                 <i data-lucide="filter" class="w-3.5 h-3.5"></i>
                 <span>Filter</span>
             </button>
-            <button type="button" onclick="window.print()" class="px-3.5 py-1.5 rounded-xl bg-[#c00000] hover:bg-red-700 text-white font-bold flex items-center gap-1 cursor-pointer shadow-xs">
+            <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank" onclick="return openSalesReportPrint(event)" class="px-3.5 py-1.5 rounded-xl bg-[#c00000] hover:bg-red-700 text-white font-bold flex items-center gap-1 cursor-pointer shadow-xs">
                 <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                 <span>Print</span>
-            </button>
+            </a>
         </form>
     </div>
 
@@ -352,6 +437,24 @@ $chartProfit  = array_map(fn($x) => round($x['profit'], 2), $top5);
 </main>
 
 <script>
+function openSalesReportPrint(e) {
+    if (e) e.preventDefault();
+    const form = document.getElementById('sales-report-filter-form');
+    const params = new URLSearchParams();
+    if (form) {
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            const val = String(v).trim();
+            if (val !== '') {
+                params.set(k, val);
+            }
+        }
+    }
+    params.set('print', '1');
+    window.open('sales_report.php?' + params.toString(), '_blank');
+    return false;
+}
+
 function filterTable(tbodyId, query) {
     const q = query.toLowerCase().trim();
     const rows = document.querySelectorAll('#' + tbodyId + ' tr');

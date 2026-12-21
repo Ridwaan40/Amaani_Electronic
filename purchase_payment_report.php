@@ -1,20 +1,31 @@
 <?php
-require_once __DIR__ . '/includes/header.php';
-require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/bootstrap.php';
+ErpSecurity::startSession();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+ErpAuth::requireUser();
+require_once __DIR__ . '/config/db.php';
 require_once __DIR__ . '/includes/report_chrome.php';
 
-$startDate  = trim($_GET['start_date'] ?? '');
-$endDate    = trim($_GET['end_date'] ?? '');
+$pdo           = getDB();
+$currentBranch = trim((string) ($_GET['branch'] ?? ($_SESSION['user']['branch'] ?? 'Boorama Branch')));
+if ($currentBranch === '') {
+    $currentBranch = 'Boorama Branch';
+}
+
+$startDate  = trim((string) ($_GET['start_date'] ?? ''));
+$endDate    = trim((string) ($_GET['end_date'] ?? ''));
 if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
     [$startDate, $endDate] = [$endDate, $startDate];
 }
 $supplierId = intval($_GET['supplier_id'] ?? 0);
-$payStatus  = trim($_GET['payment_status'] ?? '');
-$searchKey  = trim($_GET['search'] ?? '');
+$payStatus  = trim((string) ($_GET['payment_status'] ?? ''));
+$searchKey  = trim((string) ($_GET['search'] ?? ''));
+$isPrint    = (($_GET['print'] ?? '') === '1');
 $isErp      = defined('DB_NAME') && DB_NAME === 'erp';
 $hasFilters = ($startDate !== '' || $endDate !== '' || $supplierId > 0 || $payStatus !== '' || $searchKey !== '');
-
-$suppliers = $pdo->query("SELECT id, name FROM suppliers " . ($isErp ? "WHERE deleted_at IS NULL " : "") . "ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
 
 $rows = [];
 $sumSubtotal   = 0.00;
@@ -123,6 +134,78 @@ foreach ($rows as $r) {
 }
 $totalTx = count($rows);
 $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
+
+$baseParams = array_filter([
+    'branch'         => $currentBranch,
+    'start_date'     => $startDate !== '' ? $startDate : null,
+    'end_date'       => $endDate !== '' ? $endDate : null,
+    'supplier_id'    => $supplierId > 0 ? $supplierId : null,
+    'payment_status' => $payStatus !== '' ? $payStatus : null,
+    'search'         => $searchKey !== '' ? $searchKey : null,
+]);
+$backUrl  = 'purchase_payment_report.php?' . http_build_query($baseParams);
+$printUrl = 'purchase_payment_report.php?' . http_build_query($baseParams + ['print' => '1']);
+
+if ($isPrint) {
+    $printRows = [];
+    foreach ($rows as $r) {
+        $printRows[] = [
+            date('d/m/Y', strtotime($r['purchase_date'])),
+            $r['supplier_name'],
+            $r['supplier_phone'] ?: '—',
+            $r['tx_type'],
+            '$' . number_format(floatval($r['subtotal']), 2),
+            '$' . number_format(floatval($r['discount']), 2),
+            '$' . number_format(floatval($r['net_price']), 2),
+            '$' . number_format(floatval($r['additionals']), 2),
+            '$' . number_format(floatval($r['paid_amount']), 2),
+            '$' . number_format(floatval($r['balance']), 2),
+            $r['payment_method'],
+            $r['purchased_by'],
+        ];
+    }
+    renderStandaloneReportPrintPage([
+        'page_title'   => 'Purchase Payment Report',
+        'report_title' => 'PURCHASE PAYMENT REPORT',
+        'back_label'   => 'Back to Purchase Payment Report',
+        'back_url'     => $backUrl,
+        'start_date'   => $startDate,
+        'end_date'     => $endDate,
+        'user_display' => $userDisplay,
+        'compact'      => true,
+        'empty_text'   => 'No records found',
+        'columns'      => [
+            ['label' => 'Date',         'align' => 'text-center'],
+            ['label' => 'Supplier',     'align' => 'text-left'],
+            ['label' => 'Phone',        'align' => 'text-center'],
+            ['label' => 'Type',         'align' => 'text-center'],
+            ['label' => 'Sub Total',    'align' => 'text-left'],
+            ['label' => 'Discount',     'align' => 'text-left'],
+            ['label' => 'Net Price',    'align' => 'text-left', 'bold' => true],
+            ['label' => 'Additionals',  'align' => 'text-left'],
+            ['label' => 'Paid Amount',  'align' => 'text-left', 'bold' => true],
+            ['label' => 'Balance',      'align' => 'text-left', 'bold' => true],
+            ['label' => 'Pay Method',   'align' => 'text-center'],
+            ['label' => 'Purchased By', 'align' => 'text-left'],
+        ],
+        'rows'         => $printRows,
+        'footer_cells' => [
+            ['colspan' => 4, 'align' => 'text-right', 'text' => 'Grand Totals:'],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($sumSubtotal, 2)],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($sumDiscount, 2)],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($sumNet, 2)],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($sumAdditional, 2)],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($sumPaid, 2)],
+            ['colspan' => 1, 'align' => 'text-left',  'text' => '$' . number_format($sumBalance, 2)],
+            ['colspan' => 2, 'text' => ''],
+        ],
+    ]);
+}
+
+$suppliers = $pdo->query("SELECT id, name FROM suppliers " . ($isErp ? "WHERE deleted_at IS NULL " : "") . "ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+
+require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/sidebar.php';
 ?>
 
 <main class="flex-1 min-w-0 space-y-4">
@@ -132,10 +215,10 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
             <p class="text-[11px] text-slate-500 font-medium">Manage Your Purchases Payment Statement</p>
         </div>
         <div class="flex items-center gap-2">
-            <button type="button" onclick="window.print()" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs flex items-center gap-1.5 cursor-pointer">
+            <a href="<?= htmlspecialchars($printUrl) ?>" target="_blank" onclick="return openPurPayPrint(event)" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs flex items-center gap-1.5 cursor-pointer">
                 <i data-lucide="printer" class="w-3.5 h-3.5"></i>
                 <span>Print Report</span>
-            </button>
+            </a>
             <a href="purchases_list.php?branch=<?= urlencode($currentBranch) ?>" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs flex items-center gap-1.5">
                 <i data-lucide="list" class="w-3.5 h-3.5 text-slate-500"></i>
                 <span>Purchases List</span>
@@ -294,5 +377,25 @@ $userDisplay = $_SESSION['user']['name'] ?? ($_SESSION['user_name'] ?? 'Admin');
         <?php renderReportFooterStrip($userDisplay); ?>
     </div>
 </main>
+
+<script>
+function openPurPayPrint(e) {
+    if (e) e.preventDefault();
+    const form = document.getElementById('purpay-filter-box');
+    const params = new URLSearchParams();
+    if (form) {
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            const val = String(v).trim();
+            if (val !== '' && !(k === 'supplier_id' && val === '0')) {
+                params.set(k, val);
+            }
+        }
+    }
+    params.set('print', '1');
+    window.open('purchase_payment_report.php?' + params.toString(), '_blank');
+    return false;
+}
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>
