@@ -25,7 +25,7 @@ $purpose    = trim((string) ($_GET['purpose'] ?? ''));
 $pmId       = intval($_GET['payment_method_id'] ?? 0);
 $searchKey  = trim((string) ($_GET['search'] ?? ''));
 $isPrint    = (($_GET['print'] ?? '') === '1');
-$isErp      = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp      = isErpSchema();
 $hasFilters = ($startDate !== '' || $endDate !== '' || $customerId > 0 || $purpose !== '' || $pmId > 0 || $searchKey !== '');
 
 $rows = [];

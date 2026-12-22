@@ -19,7 +19,7 @@ try {
         throw new Exception("Payment amount must be greater than zero.");
     }
 
-    $isErp = defined('DB_NAME') && DB_NAME === 'erp';
+    $isErp = isErpSchema();
 
     if ($isErp) {
         // Fetch sale record in erp

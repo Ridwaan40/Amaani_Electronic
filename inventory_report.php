@@ -2,7 +2,7 @@
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/report_chrome.php';
 
-$isErp  = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp  = isErpSchema();
 $preset = trim($_GET['preset'] ?? 'All Time');
 $today  = date('Y-m-d');
 

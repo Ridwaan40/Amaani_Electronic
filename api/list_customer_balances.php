@@ -8,7 +8,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 }
 
 $offset = lazyListOffset();
-$isErp = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp = isErpSchema();
 $currentBranch = lazyListString('branch', 100);
 $customerId = lazyListString('customer_id', 20);
 $search = lazyListString('q');

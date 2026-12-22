@@ -4,7 +4,7 @@ declare(strict_types=1);
 if (!function_exists('loadCustomerHistoryData')) {
     function loadCustomerHistoryData(PDO $pdo, array $input, bool $includeRecords = true): array
     {
-        $isErp         = defined('DB_NAME') && DB_NAME === 'erp';
+        $isErp         = isErpSchema();
         $customerId    = intval($input['customer_id'] ?? 0);
         $searchQuery   = trim((string) ($input['q'] ?? ''));
         $deptFilter    = trim((string) ($input['dept'] ?? 'All Departments'));

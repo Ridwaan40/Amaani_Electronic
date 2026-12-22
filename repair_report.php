@@ -11,7 +11,7 @@ $techFilter  = intval($_GET['technician'] ?? 0);
 $svcFilter   = trim($_GET['service'] ?? 'All Services');
 $searchKey   = trim($_GET['search'] ?? '');
 
-if (defined('DB_NAME') && DB_NAME === 'erp') {
+if (isErpSchema()) {
     $technicians = $pdo->query("SELECT id, full_name AS name FROM technicians ORDER BY full_name ASC")->fetchAll(PDO::FETCH_ASSOC);
     $services    = $pdo->query("SELECT id, name FROM repair_services ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
 

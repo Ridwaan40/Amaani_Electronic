@@ -25,7 +25,7 @@ try {
         exit;
     }
 
-    if (defined('DB_NAME') && DB_NAME === 'erp') {
+    if (isErpSchema()) {
         $saleId = intval($item['sale_id']);
         $qty    = max(0, floatval($item['qty']) - floatval($item['returned_qty'] ?? 0));
         $prodId = intval($item['product_id'] ?? 0);

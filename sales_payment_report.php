@@ -24,7 +24,7 @@ $customerId = intval($_GET['customer_id'] ?? 0);
 $payStatus  = trim((string) ($_GET['payment_status'] ?? ''));
 $searchKey  = trim((string) ($_GET['search'] ?? ''));
 $isPrint    = (($_GET['print'] ?? '') === '1');
-$isErp      = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp      = isErpSchema();
 $hasFilters = ($startDate !== '' || $endDate !== '' || $customerId > 0 || $payStatus !== '' || $searchKey !== '');
 
 $rows = [];

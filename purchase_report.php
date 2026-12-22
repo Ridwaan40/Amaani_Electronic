@@ -23,7 +23,7 @@ if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
 $supplierId = intval($_GET['supplier_id'] ?? 0);
 $searchKey  = trim((string) ($_GET['search'] ?? ''));
 $isPrint    = (($_GET['print'] ?? '') === '1');
-$isErp      = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp      = isErpSchema();
 $hasFilters = ($startDate !== '' || $endDate !== '' || $supplierId > 0 || $searchKey !== '');
 
 $rows = [];

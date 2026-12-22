@@ -15,7 +15,7 @@ if ($currentBranch === '') {
     $currentBranch = 'Boorama Branch';
 }
 
-$isErp          = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp          = isErpSchema();
 $selectedCustId = intval($_GET['customer_id'] ?? 0);
 $searchQuery    = trim((string) ($_GET['q'] ?? ''));
 $tableSearch    = trim((string) ($_GET['table_search'] ?? ''));

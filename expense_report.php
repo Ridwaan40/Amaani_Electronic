@@ -22,7 +22,7 @@ if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
 $typeFilter = intval($_GET['category_id'] ?? 0);
 $searchKey  = trim((string) ($_GET['search'] ?? ''));
 $isPrint    = (($_GET['print'] ?? '') === '1');
-$isErp      = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp      = isErpSchema();
 $hasFilters = ($startDate !== '' || $endDate !== '' || $typeFilter > 0 || $searchKey !== '');
 
 $categories  = [];

@@ -25,7 +25,7 @@ $txFilter   = trim((string) ($_GET['transaction_type'] ?? ''));
 $termFilter = trim((string) ($_GET['liability_term'] ?? ''));
 $searchKey  = trim((string) ($_GET['search'] ?? ''));
 $isPrint    = (($_GET['print'] ?? '') === '1');
-$isErp      = defined('DB_NAME') && DB_NAME === 'erp';
+$isErp      = isErpSchema();
 $hasFilters = ($startDate !== '' || $endDate !== '' || $supplierId > 0 || $txFilter !== '' || $termFilter !== '' || $searchKey !== '');
 
 $supCond   = $isErp ? 'WHERE deleted_at IS NULL' : '';

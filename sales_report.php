@@ -22,7 +22,7 @@ if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
 }
 $isPrint = (($_GET['print'] ?? '') === '1');
 
-if (defined('DB_NAME') && DB_NAME === 'erp') {
+if (isErpSchema()) {
     $branchCond = ($currentBranch === 'All Branches') ? '1=1' : 'b.name = ' . $pdo->quote($currentBranch);
     $detailStmt = $pdo->prepare("
         SELECT
