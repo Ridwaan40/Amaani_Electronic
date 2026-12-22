@@ -29,4 +29,12 @@ if (
 ) {
     ini_set('display_errors', '1');
     error_reporting(E_ALL);
+    set_exception_handler(static function (Throwable $exception): void {
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        http_response_code(500);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo $exception->__toString();
+    });
 }
