@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 define('DB_HOST', getenv('ERP_DB_HOST') ?: '127.0.0.1');
-define('DB_PORT', (int) (getenv('ERP_DB_PORT') ?: '3306'));
+define('DB_PORT', (int) (getenv('ERP_DB_PORT') ?: '3307'));
 // Database configuration for AMAANI ELECTRONICS ERP
 define('DB_USER', getenv('ERP_DB_USER') ?: 'root');
 define('DB_PASS', getenv('ERP_DB_PASS') ?: '');
