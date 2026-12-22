@@ -11,7 +11,7 @@ $techFilter = intval($_GET['technician'] ?? 0);
 $jobStatus  = trim($_GET['status'] ?? 'All Statuses');
 $searchKey  = trim($_GET['search'] ?? '');
 
-$isErp = isErpSchema();
+$isErp = usesErpSchema();
 $isAllBranches = ($currentBranch === 'All Branches');
 
 $techniciansList = [];

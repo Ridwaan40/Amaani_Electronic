@@ -23,7 +23,7 @@ if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
 
 $isPrint  = (($_GET['print'] ?? '') === '1');
 $isExport = (($_GET['export'] ?? '') === 'csv');
-$isErp    = isErpSchema();
+$isErp    = usesErpSchema();
 $isAllBranches = ($currentBranch === 'All Branches');
 
 $cashOnHand         = 0.00;

@@ -24,7 +24,7 @@ if ((int) $customerId <= 0 && $search === '') {
     lazyListRespond(['success' => true, 'rows' => [], 'total' => 0, 'has_more' => false]);
 }
 
-$isErp = isErpSchema();
+$isErp = usesErpSchema();
 $where = [];
 $params = [];
 if ($isErp) {

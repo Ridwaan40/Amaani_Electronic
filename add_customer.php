@@ -28,7 +28,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_customer'])) {
     if (empty($name)) {
         $errorMsg = 'Fadlan geli magaca macmiilka (Customer Name is required).';
     } else {
-        if (isErpSchema()) {
+        if (usesErpSchema()) {
             $userId = intval($_SESSION['user']['id'] ?? 2);
             $bStmt = $pdo->prepare("SELECT id FROM branches WHERE name = ? LIMIT 1");
             $bStmt->execute([$branch]);

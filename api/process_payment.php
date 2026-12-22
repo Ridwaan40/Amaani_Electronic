@@ -1,6 +1,6 @@
 <?php
 header('Content-Type: application/json');
-require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../backend/schema.php';
 $pdo = getDB();
 
 try {
@@ -19,7 +19,7 @@ try {
         throw new Exception("Payment amount must be greater than zero.");
     }
 
-    $isErp = isErpSchema();
+    $isErp = usesErpSchema();
 
     if ($isErp) {
         // Fetch sale record in erp

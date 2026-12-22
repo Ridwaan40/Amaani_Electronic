@@ -19,7 +19,7 @@ if ($customerId !== '' && !ctype_digit($customerId)) {
 if ($startDate !== '' && $endDate !== '' && $startDate > $endDate) {
     [$startDate, $endDate] = [$endDate, $startDate];
 }
-if (!isErpSchema() || ((int) $customerId <= 0 && $search === '')) {
+if (!usesErpSchema() || ((int) $customerId <= 0 && $search === '')) {
     lazyListRespond(['success' => true, 'rows' => [], 'total' => 0, 'has_more' => false]);
 }
 

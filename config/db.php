@@ -43,23 +43,6 @@ function getDB(): PDO
     return $pdo;
 }
 
-function isErpSchema(): bool
-{
-    static $isErp = null;
-    if ($isErp !== null) {
-        return $isErp;
-    }
-
-    $statement = getDB()->prepare(
-        'SELECT 1 FROM information_schema.tables '
-        . 'WHERE table_schema = DATABASE() AND table_name = ? LIMIT 1'
-    );
-    $statement->execute(['expense_categories']);
-    $isErp = $statement->fetchColumn() !== false;
-
-    return $isErp;
-}
-
 function erp_db(): mysqli
 {
     static $connection = null;

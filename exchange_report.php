@@ -15,7 +15,7 @@ if ($currentBranch === '') {
     $currentBranch = 'Boorama Branch';
 }
 
-$isErp      = isErpSchema();
+$isErp      = usesErpSchema();
 $customerId = intval($_GET['customer_id'] ?? 0);
 $categoryId = intval($_GET['category_id'] ?? 0);
 $settlement = trim((string) ($_GET['settlement'] ?? ''));

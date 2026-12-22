@@ -1,6 +1,6 @@
 <?php
 header('Content-Type: application/json');
-require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../backend/schema.php';
 $pdo = getDB();
 
 $data = json_decode(file_get_contents('php://input'), true);
@@ -25,7 +25,7 @@ try {
         exit;
     }
 
-    if (isErpSchema()) {
+    if (usesErpSchema()) {
         $saleId = intval($item['sale_id']);
         $qty    = max(0, floatval($item['qty']) - floatval($item['returned_qty'] ?? 0));
         $prodId = intval($item['product_id'] ?? 0);

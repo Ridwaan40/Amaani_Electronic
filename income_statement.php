@@ -46,7 +46,7 @@ function emptyChannelMap(): array {
 }
 
 // ── 1. Determine available system date bounds ───────────────────────────────
-$isErp = isErpSchema();
+$isErp = usesErpSchema();
 if ($isErp) {
     $dateBoundsSql = "
         SELECT MIN(d) AS min_d, MAX(d) AS max_d FROM (
