@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/RepairPaymentService.php';
 
 function safeRedirect($url) {
     if (!headers_sent()) {
@@ -71,25 +72,252 @@ function resolveRepairCustomer(PDO $pdo, int $customerId, string $name, string $
     return (int) $pdo->lastInsertId();
 }
 
-$errorMsg = '';
+function normalizeRepairParts(array $parts): array {
+    if (count($parts) > 50) {
+        throw new InvalidArgumentException('A repair can include up to 50 spare-part lines.');
+    }
 
-// Edit Mode check
-$editId = intval($_GET['edit_id'] ?? 0);
-$editJob = null;
-$editParts = [];
-if ($editId > 0) {
-    $stmt = $pdo->prepare("SELECT * FROM repair_jobs WHERE id = ?");
-    $stmt->execute([$editId]);
-    $editJob = $stmt->fetch(PDO::FETCH_ASSOC);
-    if ($editJob) {
-        $pStmt = $pdo->prepare("SELECT product_id, part_name, qty, price FROM repair_job_parts WHERE repair_id = ?");
-        $pStmt->execute([$editId]);
-        $editParts = $pStmt->fetchAll(PDO::FETCH_ASSOC);
+    $normalized = [];
+    foreach ($parts as $part) {
+        if (!is_array($part)) {
+            throw new InvalidArgumentException('A spare-part line is invalid.');
+        }
+        $productId = filter_var($part['product_id'] ?? null, FILTER_VALIDATE_INT);
+        $quantity = filter_var($part['qty'] ?? null, FILTER_VALIDATE_INT);
+        $price = $part['price'] ?? null;
+        if (
+            $productId === false || $productId <= 0
+            || $quantity === false || $quantity <= 0 || $quantity > 1000000
+            || !is_numeric($price) || !is_finite((float) $price)
+            || (float) $price < 0 || (float) $price > 999999999999.99
+        ) {
+            throw new InvalidArgumentException('Enter a valid spare part, quantity, and price.');
+        }
+
+        $unitPriceCents = (int) round((float) $price * 100, 0, PHP_ROUND_HALF_UP);
+        $lineTotalCents = $quantity * $unitPriceCents;
+        if ($lineTotalCents > 99999999999999) {
+            throw new InvalidArgumentException('A spare-part price exceeds the supported amount.');
+        }
+        $normalized[] = [
+            'product_id' => (int) $productId,
+            'qty' => (int) $quantity,
+            'unit_price_cents' => $unitPriceCents,
+            'line_total_cents' => $lineTotalCents,
+        ];
+    }
+
+    return $normalized;
+}
+
+function validateRepairPaidAmount(mixed $input, float $totalAmount): float {
+    if (!is_string($input) && !is_int($input) && !is_float($input)) {
+        throw new InvalidArgumentException('Enter a valid amount paid.');
+    }
+
+    $value = trim((string) $input);
+    if ($value === '') {
+        $value = '0';
+    }
+    if (
+        !preg_match('/^\d{1,12}(?:\.\d{1,2})?$/D', $value)
+        || (float) $value > 999999999999.99
+    ) {
+        throw new InvalidArgumentException('Enter a valid amount paid with no more than two decimal places.');
+    }
+
+    $paidAmount = (float) $value;
+    if ($paidAmount > $totalAmount) {
+        throw new InvalidArgumentException('Amount paid cannot exceed the repair total.');
+    }
+
+    return $paidAmount;
+}
+
+function saveRepairParts(PDO $pdo, int $repairJobId, int $branchId, int $userId, string $intakeDate, array $parts): int {
+    if ($parts === []) {
+        return 0;
+    }
+    $partsCostCents = 0;
+
+    $productQuery = $pdo->prepare(
+        "SELECT id, is_serialized FROM products "
+        . "WHERE id = ? AND status = 'active' AND product_kind = 'stock' LIMIT 1 FOR UPDATE"
+    );
+    $stockQuery = $pdo->prepare(
+        "SELECT sb.warehouse_id, sb.qty_on_hand, sb.avg_cost "
+        . "FROM stock_balances sb JOIN warehouses w ON w.id = sb.warehouse_id "
+        . "WHERE sb.branch_id = ? AND sb.product_id = ? AND w.branch_id = sb.branch_id "
+        . "AND w.status = 'active' AND sb.qty_on_hand > 0 "
+        . "ORDER BY w.is_default DESC, w.id FOR UPDATE"
+    );
+    $stockUpdate = $pdo->prepare(
+        'UPDATE stock_balances SET qty_on_hand = qty_on_hand - ?, last_movement_at = NOW() '
+        . 'WHERE branch_id = ? AND warehouse_id = ? AND product_id = ? AND qty_on_hand >= ?'
+    );
+    $partInsert = $pdo->prepare(
+        'INSERT INTO repair_job_parts '
+        . '(repair_job_id, warehouse_id, product_id, qty, unit_price, unit_cost, charge_mode, line_total) '
+        . "VALUES (?, ?, ?, ?, ?, ?, 'billed', ?)"
+    );
+    $movementInsert = $pdo->prepare(
+        'INSERT INTO stock_movements '
+        . '(branch_id, warehouse_id, product_id, movement_type, qty_change, unit_cost, balance_after, '
+        . 'ref_type, ref_id, ref_line_id, movement_date, notes, created_by) '
+        . "VALUES (?, ?, ?, 'repair_part_out', ?, ?, ?, 'repair_job', ?, ?, ?, ?, ?)"
+    );
+
+    foreach ($parts as $part) {
+        $productQuery->execute([$part['product_id']]);
+        $product = $productQuery->fetch(PDO::FETCH_ASSOC);
+        if ($product === false) {
+            throw new InvalidArgumentException('A selected spare part is no longer active.');
+        }
+        if ((bool) $product['is_serialized']) {
+            throw new InvalidArgumentException(
+                'Serialized products cannot be used as repair parts until individual-unit tracking is configured.'
+            );
+        }
+
+        $stockQuery->execute([$branchId, $part['product_id']]);
+        $stockRows = $stockQuery->fetchAll(PDO::FETCH_ASSOC);
+        $available = array_sum(array_map(
+            static fn(array $stock): float => (float) $stock['qty_on_hand'],
+            $stockRows
+        ));
+        if ($available < $part['qty']) {
+            throw new InvalidArgumentException('There is not enough branch stock for a selected spare part.');
+        }
+
+        $remainingQty = $part['qty'];
+        foreach ($stockRows as $stock) {
+            if ($remainingQty <= 0) {
+                break;
+            }
+            $allocatedQty = min($remainingQty, (float) $stock['qty_on_hand']);
+            if ($allocatedQty <= 0) {
+                continue;
+            }
+
+            $unitCost = (float) $stock['avg_cost'];
+            $partsCostCents += (int) round($allocatedQty * $unitCost * 100, 0, PHP_ROUND_HALF_UP);
+            $newBalance = (float) $stock['qty_on_hand'] - $allocatedQty;
+            $stockUpdate->execute([
+                number_format($allocatedQty, 3, '.', ''),
+                $branchId,
+                (int) $stock['warehouse_id'],
+                $part['product_id'],
+                number_format($allocatedQty, 3, '.', ''),
+            ]);
+            if ($stockUpdate->rowCount() !== 1) {
+                throw new RuntimeException('Inventory changed while saving the repair. Reload and try again.');
+            }
+
+            $lineTotalCents = (int) round($allocatedQty * $part['unit_price_cents'], 0, PHP_ROUND_HALF_UP);
+            $partInsert->execute([
+                $repairJobId,
+                (int) $stock['warehouse_id'],
+                $part['product_id'],
+                number_format($allocatedQty, 3, '.', ''),
+                number_format($part['unit_price_cents'] / 100, 2, '.', ''),
+                number_format($unitCost, 4, '.', ''),
+                number_format($lineTotalCents / 100, 2, '.', ''),
+            ]);
+            $partId = (int) $pdo->lastInsertId();
+            $movementInsert->execute([
+                $branchId,
+                (int) $stock['warehouse_id'],
+                $part['product_id'],
+                number_format(-$allocatedQty, 3, '.', ''),
+                number_format($unitCost, 4, '.', ''),
+                number_format(max(0, $newBalance), 3, '.', ''),
+                $repairJobId,
+                $partId,
+                $intakeDate,
+                'Parts issued to repair job ' . $repairJobId,
+                $userId > 0 ? $userId : null,
+            ]);
+            $remainingQty -= $allocatedQty;
+        }
+    }
+
+    return $partsCostCents;
+}
+
+function restoreRepairParts(PDO $pdo, int $repairJobId, int $branchId, int $userId, string $movementDate): void {
+    $partsQuery = $pdo->prepare(
+        "SELECT id, warehouse_id, product_id, qty, unit_cost "
+        . "FROM repair_job_parts WHERE repair_job_id = ? AND status = 'attached' AND charge_mode = 'billed' "
+        . 'ORDER BY id FOR UPDATE'
+    );
+    $partsQuery->execute([$repairJobId]);
+    $parts = $partsQuery->fetchAll(PDO::FETCH_ASSOC);
+    if ($parts === []) {
+        return;
+    }
+
+    $stockQuery = $pdo->prepare(
+        'SELECT qty_on_hand FROM stock_balances '
+        . 'WHERE branch_id = ? AND warehouse_id = ? AND product_id = ? FOR UPDATE'
+    );
+    $stockUpdate = $pdo->prepare(
+        'UPDATE stock_balances SET qty_on_hand = ?, last_movement_at = NOW() '
+        . 'WHERE branch_id = ? AND warehouse_id = ? AND product_id = ?'
+    );
+    $movementInsert = $pdo->prepare(
+        'INSERT INTO stock_movements '
+        . '(branch_id, warehouse_id, product_id, movement_type, qty_change, unit_cost, balance_after, '
+        . 'ref_type, ref_id, ref_line_id, movement_date, notes, created_by) '
+        . "VALUES (?, ?, ?, 'repair_part_return', ?, ?, ?, 'repair_job', ?, ?, ?, ?, ?)"
+    );
+    $partUpdate = $pdo->prepare(
+        "UPDATE repair_job_parts SET status = 'removed', removed_at = NOW() "
+        . "WHERE id = ? AND status = 'attached'"
+    );
+
+    foreach ($parts as $part) {
+        $warehouseId = (int) $part['warehouse_id'];
+        $productId = (int) $part['product_id'];
+        $quantity = (float) $part['qty'];
+        $stockQuery->execute([$branchId, $warehouseId, $productId]);
+        $currentQuantity = $stockQuery->fetchColumn();
+        if ($currentQuantity === false) {
+            throw new RuntimeException('The original repair-part stock balance is missing.');
+        }
+
+        $newQuantity = (float) $currentQuantity + $quantity;
+        $stockUpdate->execute([
+            number_format($newQuantity, 3, '.', ''),
+            $branchId,
+            $warehouseId,
+            $productId,
+        ]);
+        $movementInsert->execute([
+            $branchId,
+            $warehouseId,
+            $productId,
+            number_format($quantity, 3, '.', ''),
+            number_format((float) $part['unit_cost'], 4, '.', ''),
+            number_format($newQuantity, 3, '.', ''),
+            $repairJobId,
+            (int) $part['id'],
+            $movementDate,
+            'Parts returned while editing repair job ' . $repairJobId,
+            $userId > 0 ? $userId : null,
+        ]);
+        $partUpdate->execute([(int) $part['id']]);
+        if ($partUpdate->rowCount() !== 1) {
+            throw new RuntimeException('A repair-part line changed while the repair was being edited.');
+        }
     }
 }
 
-// Fetch all Customers, Technicians, Services, and Products
-$customers = $pdo->query("SELECT id, name, phone FROM customers ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+$errorMsg = '';
+$formPaymentMethod = 'Cash';
+$formPaymentReference = '';
+$formPaidAmount = '0.00';
+
+// Resolve the branch scope before loading an editable repair.
 $repairBranchId = (int) ($_SESSION['user']['branch_id'] ?? 0);
 if ($repairBranchId <= 0) {
     $repairBranchId = -1;
@@ -98,12 +326,77 @@ if (!empty($_SESSION['user']['is_super_admin'])) {
     if ($currentBranch === 'All Branches') {
         $repairBranchId = 0;
     } else {
-        $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE name = ? LIMIT 1");
+        $branchStmt = $pdo->prepare('SELECT id FROM branches WHERE name = ? LIMIT 1');
         $branchStmt->execute([$currentBranch]);
         $selectedBranchId = (int) $branchStmt->fetchColumn();
         $repairBranchId = $selectedBranchId > 0 ? $selectedBranchId : -1;
     }
 }
+
+// Edit Mode check
+$editId = intval($_GET['edit_id'] ?? 0);
+$editJob = null;
+$editParts = [];
+if ($editId > 0) {
+    $stmt = $pdo->prepare(
+        "SELECT r.*, c.name AS customer_name, c.phone AS customer_phone, "
+        . "r.device_name AS device_model, r.repair_service_id AS service_id, "
+        . "r.service_description AS service_name, r.service_price AS service_cost, "
+        . "r.discount_amount AS discount, r.expected_completion_date AS expected_date, "
+        . "COALESCE(parts.parts_cost, 0) AS parts_cost, "
+        . "GREATEST(0, r.service_price + COALESCE(parts.parts_cost, 0) - r.discount_amount) AS total_amount, "
+        . "COALESCE(payments.paid_amount, 0) AS paid_amount, "
+        . "COALESCE(("
+        . "SELECT CASE pm.code WHEN 'zaad' THEN 'Zaad Services' WHEN 'edahab' THEN 'E-Dahab' "
+        . "WHEN 'bank' THEN 'Bank Transfer' ELSE 'Cash' END "
+        . "FROM customer_payments cp "
+        . "LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id "
+        . "WHERE cp.repair_job_id = r.id AND cp.status = 'posted' AND cp.direction = 'in' "
+        . "ORDER BY cp.id DESC LIMIT 1"
+        . "), 'Cash') AS payment_method "
+        . "FROM repair_jobs r "
+        . "LEFT JOIN customers c ON c.id = r.customer_id "
+        . "LEFT JOIN ("
+        . "SELECT repair_job_id, SUM(line_total) AS parts_cost FROM repair_job_parts "
+        . "WHERE status = 'attached' AND charge_mode = 'billed' GROUP BY repair_job_id"
+        . ") parts ON parts.repair_job_id = r.id "
+        . "LEFT JOIN ("
+        . "SELECT cp.repair_job_id, "
+        . "SUM(CASE WHEN cp.direction = 'in' THEN cp.amount + cp.discount_amount "
+        . "WHEN cp.direction = 'out' THEN -cp.amount ELSE 0 END) AS paid_amount "
+        . "FROM customer_payments cp "
+        . "WHERE cp.status = 'posted' AND cp.repair_job_id IS NOT NULL "
+        . "GROUP BY cp.repair_job_id"
+        . ") payments ON payments.repair_job_id = r.id "
+        . "WHERE r.id = ? AND (? = 0 OR r.branch_id = ?)"
+    );
+    $stmt->execute([$editId, $repairBranchId, $repairBranchId]);
+    $editJob = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($editJob) {
+        $editJob['status'] = [
+            'received' => 'Received',
+            'in_progress' => 'In Progress',
+            'ready_for_pickup' => 'Ready',
+            'delivered' => 'Delivered',
+        ][$editJob['status']] ?? $editJob['status'];
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            $formPaymentMethod = (string) ($editJob['payment_method'] ?? 'Cash');
+            $formPaidAmount = number_format((float) ($editJob['paid_amount'] ?? 0), 2, '.', '');
+        }
+        $pStmt = $pdo->prepare(
+            "SELECT rjp.product_id, p.name AS part_name, rjp.qty, rjp.unit_price AS price "
+            . "FROM repair_job_parts rjp "
+            . "LEFT JOIN products p ON p.id = rjp.product_id "
+            . "WHERE rjp.repair_job_id = ? AND rjp.status = 'attached' AND rjp.charge_mode = 'billed' "
+            . "ORDER BY rjp.id"
+        );
+        $pStmt->execute([$editId]);
+        $editParts = $pStmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+}
+
+// Fetch all Customers, Technicians, Services, and Products
+$customers = $pdo->query("SELECT id, name, phone FROM customers ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
 $technicianStmt = $pdo->prepare(
     "SELECT id, full_name AS name, phone FROM technicians "
     . "WHERE status = 'active' AND (? = 0 OR branch_id = ?) ORDER BY full_name ASC"
@@ -116,10 +409,11 @@ $services = $pdo->query(
 )->fetchAll(PDO::FETCH_ASSOC);
 $productStmt = $pdo->prepare(
     "SELECT p.id, p.name, p.barcode, p.retail_price, "
-    . "COALESCE(SUM(sb.qty_on_hand), 0) AS stock_qty "
+    . "COALESCE(SUM(CASE WHEN w.id IS NOT NULL THEN sb.qty_on_hand ELSE 0 END), 0) AS stock_qty "
     . "FROM products p LEFT JOIN stock_balances sb "
     . "ON sb.product_id = p.id AND (? = 0 OR sb.branch_id = ?) "
-    . "WHERE p.status = 'active' "
+    . "LEFT JOIN warehouses w ON w.id = sb.warehouse_id AND w.branch_id = sb.branch_id AND w.status = 'active' "
+    . "WHERE p.status = 'active' AND p.product_kind = 'stock' AND p.is_serialized = 0 "
     . "GROUP BY p.id, p.name, p.barcode, p.retail_price "
     . "ORDER BY p.name ASC LIMIT 100"
 );
@@ -174,103 +468,166 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
     $serviceName = !empty($serviceParts) ? implode(' + ', $serviceParts) : '';
 
     $techCost = floatval($_POST['technician_cost'] ?? 0);
-    $partsCost = floatval($_POST['parts_total_cost'] ?? 0);
+    $partsCost = 0.0;
     $discount = floatval($_POST['discount'] ?? 0);
     $totalAmount = max(0, ($serviceCost + $partsCost) - $discount);
-    $paidAmount = floatval($_POST['paid_amount'] ?? 0);
-    $paymentMethod = trim($_POST['payment_method'] ?? 'Cash');
+    $paidAmount = 0.0;
+    $rawPaymentMethod = $_POST['payment_method'] ?? 'Cash';
+    $paymentMethod = is_string($rawPaymentMethod) ? trim($rawPaymentMethod) : '';
+    $rawPaymentReference = $_POST['reference_no'] ?? '';
+    $paymentReference = is_string($rawPaymentReference) ? trim($rawPaymentReference) : '';
+    $rawPaidAmount = $_POST['paid_amount'] ?? '0.00';
+    $formPaidAmount = is_string($rawPaidAmount) ? $rawPaidAmount : '0.00';
+    $formPaymentMethod = $paymentMethod;
+    $formPaymentReference = $paymentReference;
     $branch = $currentBranch !== 'All Branches' ? $currentBranch : 'Boorama Branch';
     $createdBy = $_SESSION['user']['name'] ?? 'Admin';
 
     if (empty($customerName) || empty($deviceModel) || empty($reportedProblem)) {
         $errorMsg = "Fadlan buuxi Macmiilka, Qalabka (Device Model), iyo Dhibaatada jirta (Problem Description).";
     } else {
-        $jobBranchId = $repairBranchId > 0
-            ? $repairBranchId
-            : (int) ($_SESSION['user']['branch_id'] ?? 0);
+        $jobBranchId = $editId > 0 && $editJob
+            ? (int) $editJob['branch_id']
+            : ($repairBranchId > 0 ? $repairBranchId : (int) ($_SESSION['user']['branch_id'] ?? 0));
         $userId = (int) ($_SESSION['user']['id'] ?? 0);
         try {
             if ($jobBranchId <= 0) {
                 throw new InvalidArgumentException('Choose a valid branch before registering the repair.');
             }
+            if ($editId > 0 && !$editJob) {
+                throw new InvalidArgumentException('The repair job was not found or is outside your branch access.');
+            }
+            if ($userId <= 0) {
+                throw new InvalidArgumentException('A valid user session is required to save a repair.');
+            }
             $pdo->beginTransaction();
-            $customerId = resolveRepairCustomer(
-                $pdo,
-                $customerId,
-                $customerName,
-                $customerPhone,
-                $jobBranchId,
-                $userId
+            $repairParts = normalizeRepairParts(
+                isset($_POST['parts']) && is_array($_POST['parts']) ? $_POST['parts'] : []
             );
-
-        if ($editId > 0) {
-            // Reverse old technician balance & old customer repair debt before applying updates
-            if ($editJob) {
-                $oldTechId = intval($editJob['technician_id'] ?? 0);
-                $oldTechCost = floatval($editJob['technician_cost'] ?? 0);
-                if ($oldTechId > 0 && $oldTechCost > 0) {
-                    $pdo->prepare("UPDATE technicians SET current_balance = GREATEST(0, current_balance - ?) WHERE id = ?")->execute([$oldTechCost, $oldTechId]);
+            $partsCost = array_sum(array_column($repairParts, 'line_total_cents')) / 100;
+            $totalAmount = max(0, ($serviceCost + $partsCost) - $discount);
+            if ($editId > 0) {
+                if ($customerId !== (int) $editJob['customer_id']) {
+                    throw new InvalidArgumentException(
+                        'A repair with posted payments cannot be reassigned to another customer.'
+                    );
                 }
-
-                $oldCustId = intval($editJob['customer_id'] ?? 0);
-                $oldCustName = trim($editJob['customer_name'] ?? '');
-                $oldDue = max(0, floatval($editJob['total_amount']) - floatval($editJob['paid_amount']));
-                if ($oldDue > 0) {
-                    if ($oldCustId > 0) {
-                        $pdo->prepare("UPDATE customers SET current_balance = GREATEST(0, current_balance - ?) WHERE id = ?")->execute([$oldDue, $oldCustId]);
-                    } elseif (!empty($oldCustName)) {
-                        $pdo->prepare("UPDATE customers SET current_balance = GREATEST(0, current_balance - ?) WHERE name = ?")->execute([$oldDue, $oldCustName]);
-                    }
-                }
+                $customerId = (int) $editJob['customer_id'];
+                $paidAmount = (float) $editJob['paid_amount'];
+            } else {
+                $paidAmount = validateRepairPaidAmount($_POST['paid_amount'] ?? '0', $totalAmount);
+                $customerId = resolveRepairCustomer(
+                    $pdo,
+                    $customerId,
+                    $customerName,
+                    $customerPhone,
+                    $jobBranchId,
+                    $userId
+                );
             }
 
-            // Update Existing Job
-            $upd = $pdo->prepare("
-                UPDATE repair_jobs SET 
-                customer_id = ?, customer_name = ?, customer_phone = ?,
-                device_model = ?, brand = ?, serial_imei = ?, passcode = ?,
-                reported_problem = ?, diagnostic_notes = ?,
-                technician_id = ?, technician_name = ?, technician_cost = ?,
-                service_id = ?, service_name = ?, service_cost = ?,
-                parts_cost = ?, discount = ?, total_amount = ?, paid_amount = ?,
-                status = ?, payment_method = ?, intake_date = ?, expected_date = ?
-                WHERE id = ?
-            ");
-            $upd->execute([
-                $customerId ?: null, $customerName, $customerPhone,
-                $deviceModel, $brand, $serialImei, $passcode,
-                $reportedProblem, $diagnosticNotes,
-                $techId ?: null, $techName, $techCost,
-                $serviceId ?: null, $serviceName, $serviceCost,
-                $partsCost, $discount, $totalAmount, $paidAmount,
-                $initialStatus, $paymentMethod, $intakeDate, $expectedDate,
-                $editId
-            ]);
-            $savedId = $editId;
-
-            // Credit updated technician's balance
-            if ($techId > 0 && $techCost > 0) {
-                $pdo->prepare("UPDATE technicians SET current_balance = current_balance + ? WHERE id = ?")->execute([$techCost, $techId]);
-            }
-
-            // Add updated unpaid repair debt to customer's balance
-            $newDue = max(0, $totalAmount - $paidAmount);
-            if ($newDue > 0) {
-                if ($customerId > 0) {
-                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE id = ?")->execute([$newDue, $customerId]);
-                } elseif (!empty($customerName)) {
-                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE name = ?")->execute([$newDue, $customerName]);
-                }
-            }
-        } else {
-            $jobNum = 'REP-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
             $statusMap = [
                 'Received' => 'received',
                 'In Progress' => 'in_progress',
                 'Ready' => 'ready_for_pickup',
                 'Delivered' => 'delivered',
             ];
-            $jobStatus = $statusMap[$initialStatus] ?? 'received';
+            if (!isset($statusMap[$initialStatus])) {
+                throw new InvalidArgumentException('Select a valid repair status.');
+            }
+            $jobStatus = $statusMap[$initialStatus];
+
+            if ($editId > 0) {
+                $lockedJobQuery = $pdo->prepare(
+                    'SELECT * FROM repair_jobs WHERE id = ? AND branch_id = ? FOR UPDATE'
+                );
+                $lockedJobQuery->execute([$editId, $jobBranchId]);
+                $lockedJob = $lockedJobQuery->fetch(PDO::FETCH_ASSOC);
+                if (!$lockedJob || (int) $lockedJob['customer_id'] !== $customerId) {
+                    throw new InvalidArgumentException(
+                        'The repair changed or is no longer available in this branch. Reload and try again.'
+                    );
+                }
+
+                $oldPartsQuery = $pdo->prepare(
+                    "SELECT COALESCE(SUM(line_total), 0) AS billed_parts, "
+                    . "COALESCE(SUM(ROUND(qty * unit_cost * 100, 0)), 0) AS parts_cost_cents "
+                    . "FROM repair_job_parts WHERE repair_job_id = ? "
+                    . "AND status = 'attached' AND charge_mode = 'billed'"
+                );
+                $oldPartsQuery->execute([$editId]);
+                $oldParts = $oldPartsQuery->fetch(PDO::FETCH_ASSOC);
+                $oldPartsAmount = (float) ($oldParts['billed_parts'] ?? 0);
+                $oldPartsCostCents = (int) round((float) ($oldParts['parts_cost_cents'] ?? 0));
+                $oldTotalCents = max(
+                    0,
+                    (int) round((
+                        (float) $lockedJob['service_price']
+                        + $oldPartsAmount
+                        - (float) $lockedJob['discount_amount']
+                    ) * 100)
+                );
+
+                restoreRepairParts($pdo, $editId, $jobBranchId, $userId, $intakeDate);
+                $updateJob = $pdo->prepare(
+                    'UPDATE repair_jobs SET device_name = ?, brand = ?, serial_imei = ?, '
+                    . 'reported_problem = ?, diagnostic_notes = ?, technician_id = ?, technician_cost = ?, '
+                    . 'status = ?, intake_date = ?, expected_completion_date = ?, service_description = ?, '
+                    . 'service_price = ?, discount_amount = ?, updated_by = ? '
+                    . 'WHERE id = ? AND branch_id = ?'
+                );
+                $updateJob->execute([
+                    $deviceModel,
+                    $brand !== '' ? $brand : null,
+                    $serialImei !== '' ? $serialImei : null,
+                    $reportedProblem,
+                    $diagnosticNotes !== '' ? $diagnosticNotes : null,
+                    $techId > 0 ? $techId : null,
+                    $techCost,
+                    $jobStatus,
+                    $intakeDate,
+                    $expectedDate,
+                    $serviceName !== '' ? $serviceName : null,
+                    $serviceCost,
+                    $discount,
+                    $userId,
+                    $editId,
+                    $jobBranchId,
+                ]);
+                $savedId = $editId;
+                $partsCostCents = saveRepairParts(
+                    $pdo,
+                    $savedId,
+                    $jobBranchId,
+                    $userId,
+                    $intakeDate,
+                    $repairParts
+                );
+                RepairPaymentService::updateTechnicianAccrual(
+                    $pdo,
+                    $savedId,
+                    $jobBranchId,
+                    $userId,
+                    (int) ($lockedJob['technician_id'] ?? 0),
+                    (int) round((float) $lockedJob['technician_cost'] * 100),
+                    $techId,
+                    (int) round($techCost * 100),
+                    (string) $lockedJob['job_no']
+                );
+                RepairPaymentService::updateRepairFinancials(
+                    $pdo,
+                    $savedId,
+                    $jobBranchId,
+                    $customerId,
+                    $userId,
+                    (string) $lockedJob['job_no'],
+                    $oldTotalCents,
+                    $oldPartsCostCents,
+                    (int) round($totalAmount * 100),
+                    $partsCostCents
+                );
+            } else {
+            $jobNum = 'REP-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
 
             $insert = $pdo->prepare("
                 INSERT INTO repair_jobs
@@ -292,50 +649,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                 $pdo->prepare("UPDATE technicians SET current_balance = current_balance + ? WHERE id = ?")->execute([$techCost, $techId]);
             }
 
-            // Add unpaid repair debt to customer's balance
-            $newDue = max(0, $totalAmount - $paidAmount);
-            if ($newDue > 0) {
-                if ($customerId > 0) {
-                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE id = ?")->execute([$newDue, $customerId]);
-                } elseif (!empty($customerName)) {
-                    $pdo->prepare("UPDATE customers SET current_balance = current_balance + ? WHERE name = ?")->execute([$newDue, $customerName]);
-                }
             }
-        }
 
-        // For edit mode: always restore old stock & clear old parts before saving updated parts
-        if ($editId > 0) {
-            $oldParts = $pdo->prepare("SELECT product_id, qty FROM repair_job_parts WHERE repair_id = ? AND product_id IS NOT NULL AND product_id > 0");
-            $oldParts->execute([$savedId]);
-            $restoreStmt = $pdo->prepare("UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?");
-            foreach ($oldParts->fetchAll(PDO::FETCH_ASSOC) as $old) {
-                $restoreStmt->execute([$old['qty'], $old['product_id']]);
-            }
-            $pdo->prepare("DELETE FROM repair_job_parts WHERE repair_id = ?")->execute([$savedId]);
-        }
-
-        // Save spare parts used & DEDUCT from inventory stock
-        if (isset($_POST['parts']) && is_array($_POST['parts'])) {
-            $partStmt = $pdo->prepare("INSERT INTO repair_job_parts (repair_id, product_id, part_name, qty, price, total) VALUES (?, ?, ?, ?, ?, ?)");
-            $deductStmt = $pdo->prepare("UPDATE products SET stock_qty = GREATEST(0, stock_qty - ?) WHERE id = ?");
-
-            foreach ($_POST['parts'] as $part) {
-                $pName    = trim($part['name'] ?? '');
-                $pQty     = max(1, intval($part['qty'] ?? 1));
-                $pPrice   = floatval($part['price'] ?? 0);
-                $pTotal   = $pQty * $pPrice;
-                $pProdId  = intval($part['product_id'] ?? 0);
-
-                if (!empty($pName)) {
-                    // Insert spare part record
-                    $partStmt->execute([$savedId, $pProdId ?: null, $pName, $pQty, $pPrice, $pTotal]);
-
-                    // Deduct from inventory if product_id is set
-                    if ($pProdId > 0) {
-                        $deductStmt->execute([$pQty, $pProdId]);
-                    }
-                }
-            }
+        if ($editId === 0) {
+            $partsCostCents = saveRepairParts(
+                $pdo,
+                (int) $savedId,
+                $jobBranchId,
+                $userId,
+                $intakeDate,
+                $repairParts
+            );
+            RepairPaymentService::postInitialPayment(
+                $pdo,
+                (int) $savedId,
+                $jobBranchId,
+                $customerId,
+                $userId,
+                $jobNum,
+                $intakeDate,
+                $paymentMethod,
+                $paymentReference,
+                (int) round($totalAmount * 100),
+                (int) round($paidAmount * 100),
+                $partsCostCents
+            );
         }
 
             $pdo->commit();
@@ -367,15 +705,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                 <h1 class="text-lg font-black text-slate-800 tracking-tight">
                     <?= $editJob ? 'Edit Repair Job Ticket' : 'Create Repair Job Ticket' ?>
                 </h1>
-                <p class="text-xs text-slate-400 font-medium">Record device diagnostics, customer specs, technician tasking, and billing</p>
+                <p class="text-xs text-slate-400 font-medium">Record device diagnostics, customer specs, technician
+                    tasking, and billing</p>
             </div>
         </div>
         <div class="flex items-center gap-2">
-            <a href="technicians.php?report=costs" class="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs shadow-xs transition-colors flex items-center gap-1.5">
+            <a href="technicians.php?report=costs"
+                class="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs shadow-xs transition-colors flex items-center gap-1.5">
                 <i data-lucide="trending-up" class="w-3.5 h-3.5 text-emerald-600"></i>
                 <span>Technician Costs</span>
             </a>
-            <a href="repairs.php" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs transition-colors flex items-center gap-1.5">
+            <a href="repairs.php"
+                class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs transition-colors flex items-center gap-1.5">
                 <i data-lucide="arrow-left" class="w-3.5 h-3.5 text-slate-500"></i>
                 <span>Back to Repairs</span>
             </a>
@@ -384,18 +725,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
 
     <!-- Alert Messages -->
     <?php if (!empty($errorMsg)): ?>
-        <div class="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-center gap-2">
-            <i data-lucide="alert-circle" class="w-4 h-4 text-red-500 shrink-0"></i>
-            <span><?= htmlspecialchars($errorMsg) ?></span>
-        </div>
+    <div
+        class="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-center gap-2">
+        <i data-lucide="alert-circle" class="w-4 h-4 text-red-500 shrink-0"></i>
+        <span><?= htmlspecialchars($errorMsg) ?></span>
+    </div>
     <?php endif; ?>
 
     <!-- Main Repair Ticket Form matching Screenshot 4 (6 Cards in Grid) -->
-    <form method="POST" action="create_repair.php<?= $editId ? '?edit_id=' . $editId : '' ?>" id="repair-form" class="space-y-4">
+    <form method="POST" action="create_repair.php<?= $editId ? '?edit_id=' . $editId : '' ?>" id="repair-form"
+        class="space-y-4">
         <input type="hidden" name="save_repair_job" value="1">
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            
+
             <!-- ════════ LEFT COLUMN ════════ -->
             <div class="space-y-4">
 
@@ -406,23 +749,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                             <i data-lucide="user" class="w-4 h-4"></i>
                             <span>1. Customer Information</span>
                         </div>
-                        <button type="button" onclick="openNewCustomerQuickModal()" class="px-2.5 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white font-extrabold text-[10px] tracking-tight">
+                        <button type="button" onclick="openNewCustomerQuickModal()"
+                            class="px-2.5 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white font-extrabold text-[10px] tracking-tight">
                             + New Customer
                         </button>
                     </div>
                     <div class="p-4 space-y-3 text-xs">
                         <div>
-                            <label class="block font-bold text-slate-700 mb-1">Search Customer (by Name or Phone) <span class="text-red-500">*</span></label>
+                            <label class="block font-bold text-slate-700 mb-1">Search Customer (by Name or Phone) <span
+                                    class="text-red-500">*</span></label>
                             <div class="relative">
-                                <div class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
+                                <div
+                                    class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
                                     <i data-lucide="search" class="w-4 h-4"></i>
                                 </div>
-                                <select id="customer-select" onchange="onCustomerSelectChange(this)" class="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-medium">
+                                <select id="customer-select" onchange="onCustomerSelectChange(this)"
+                                    class="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-medium">
                                     <option value="">-- Choose Existing Customer or type below --</option>
                                     <?php foreach ($customers as $c): ?>
-                                        <option value="<?= $c['id'] ?>" data-name="<?= htmlspecialchars($c['name']) ?>" data-phone="<?= htmlspecialchars($c['phone'] ?? '') ?>" <?= ($editJob && $editJob['customer_id'] == $c['id']) ? 'selected' : '' ?>>
-                                            <?= htmlspecialchars($c['name']) ?> (<?= htmlspecialchars($c['phone'] ?? '') ?>)
-                                        </option>
+                                    <option value="<?= $c['id'] ?>" data-name="<?= htmlspecialchars($c['name']) ?>"
+                                        data-phone="<?= htmlspecialchars($c['phone'] ?? '') ?>"
+                                        <?= ($editJob && $editJob['customer_id'] == $c['id']) ? 'selected' : '' ?>>
+                                        <?= htmlspecialchars($c['name']) ?> (<?= htmlspecialchars($c['phone'] ?? '') ?>)
+                                    </option>
                                     <?php endforeach; ?>
                                 </select>
                             </div>
@@ -430,19 +779,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
 
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                             <div>
-                                <label class="block font-bold text-slate-700 mb-1">Customer Full Name <span class="text-red-500">*</span></label>
-                                <input type="hidden" name="customer_id" id="customer-id-input" value="<?= $editJob ? $editJob['customer_id'] : '' ?>">
-                                <input type="text" name="customer_name" id="customer-name-input" required 
-                                       value="<?= $editJob ? htmlspecialchars($editJob['customer_name']) : '' ?>"
-                                       placeholder="e.g. Ahmed Mohamed"
-                                       class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                <label class="block font-bold text-slate-700 mb-1">Customer Full Name <span
+                                        class="text-red-500">*</span></label>
+                                <input type="hidden" name="customer_id" id="customer-id-input"
+                                    value="<?= $editJob ? $editJob['customer_id'] : '' ?>">
+                                <input type="text" name="customer_name" id="customer-name-input" required
+                                    value="<?= $editJob ? htmlspecialchars($editJob['customer_name']) : '' ?>"
+                                    placeholder="e.g. Ahmed Mohamed"
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                             </div>
                             <div>
                                 <label class="block font-bold text-slate-700 mb-1">Phone Number</label>
-                                <input type="text" name="customer_phone" id="customer-phone-input" 
-                                       value="<?= $editJob ? htmlspecialchars($editJob['customer_phone']) : '' ?>"
-                                       placeholder="e.g. 063XXXXXXX / 25263..."
-                                       class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                <input type="text" name="customer_phone" id="customer-phone-input"
+                                    value="<?= $editJob ? htmlspecialchars($editJob['customer_phone']) : '' ?>"
+                                    placeholder="e.g. 063XXXXXXX / 25263..."
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                             </div>
                         </div>
                     </div>
@@ -450,31 +801,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
 
                 <!-- ── 2. Device & Problem Description ── -->
                 <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
-                    <div class="bg-[#c00000] text-white px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wide">
+                    <div
+                        class="bg-[#c00000] text-white px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wide">
                         <i data-lucide="smartphone" class="w-4 h-4"></i>
                         <span>2. Device &amp; Problem Description</span>
                     </div>
                     <div class="p-4 space-y-3 text-xs">
                         <div>
-                            <label class="block font-bold text-slate-700 mb-1">Device Name / Model <span class="text-red-500">*</span></label>
-                            <input type="text" name="device_model" required 
-                                   value="<?= $editJob ? htmlspecialchars($editJob['device_model']) : '' ?>"
-                                   placeholder="e.g. iPhone 13 Pro, HP EliteBook 840, Samsung A55"
-                                   class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                            <label class="block font-bold text-slate-700 mb-1">Device Name / Model <span
+                                    class="text-red-500">*</span></label>
+                            <input type="text" name="device_model" required
+                                value="<?= $editJob ? htmlspecialchars($editJob['device_model']) : '' ?>"
+                                placeholder="e.g. iPhone 13 Pro, HP EliteBook 840, Samsung A55"
+                                class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                         </div>
 
                         <div>
-                            <label class="block font-bold text-slate-700 mb-1">Reported Problem / Defect <span class="text-red-500">*</span></label>
-                            <textarea name="reported_problem" required rows="2" 
-                                      placeholder="Describe what the customer says is wrong with the device..."
-                                      class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs"><?= $editJob ? htmlspecialchars($editJob['reported_problem']) : '' ?></textarea>
+                            <label class="block font-bold text-slate-700 mb-1">Reported Problem / Defect <span
+                                    class="text-red-500">*</span></label>
+                            <textarea name="reported_problem" required rows="2"
+                                placeholder="Describe what the customer says is wrong with the device..."
+                                class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs"><?= $editJob ? htmlspecialchars($editJob['reported_problem']) : '' ?></textarea>
                         </div>
 
                         <div>
-                            <label class="block font-bold text-slate-700 mb-1">Diagnostic / Initial Inspection Notes</label>
-                            <textarea name="diagnostic_notes" rows="2" 
-                                      placeholder="Initial inspection notes by receiving staff..."
-                                      class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs"><?= $editJob ? htmlspecialchars($editJob['diagnostic_notes']) : '' ?></textarea>
+                            <label class="block font-bold text-slate-700 mb-1">Diagnostic / Initial Inspection
+                                Notes</label>
+                            <textarea name="diagnostic_notes" rows="2"
+                                placeholder="Initial inspection notes by receiving staff..."
+                                class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs"><?= $editJob ? htmlspecialchars($editJob['diagnostic_notes']) : '' ?></textarea>
                         </div>
                     </div>
                 </div>
@@ -486,46 +841,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                             <i data-lucide="user-cog" class="w-4 h-4"></i>
                             <span>3. Technician Assignment &amp; Timeline</span>
                         </div>
-                        <a href="technicians.php" target="_blank" class="px-2.5 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white font-extrabold text-[10px] tracking-tight">
+                        <a href="technicians.php" target="_blank"
+                            class="px-2.5 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white font-extrabold text-[10px] tracking-tight">
                             + New Technician
                         </a>
                     </div>
                     <div class="p-4 space-y-3 text-xs">
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
-                                <label class="block font-bold text-slate-700 mb-1">Assigned Technician <span class="text-red-500">*</span></label>
-                                <select name="technician_id" class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                <label class="block font-bold text-slate-700 mb-1">Assigned Technician <span
+                                        class="text-red-500">*</span></label>
+                                <select name="technician_id"
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                                     <option value="0">-- Select Technician --</option>
                                     <?php foreach ($technicians as $t): ?>
-                                        <option value="<?= $t['id'] ?>" <?= ($editJob && $editJob['technician_id'] == $t['id']) ? 'selected' : '' ?>>
-                                            <?= htmlspecialchars($t['name']) ?>
-                                        </option>
+                                    <option value="<?= $t['id'] ?>"
+                                        <?= ($editJob && $editJob['technician_id'] == $t['id']) ? 'selected' : '' ?>>
+                                        <?= htmlspecialchars($t['name']) ?>
+                                    </option>
                                     <?php endforeach; ?>
                                 </select>
                             </div>
                             <div>
                                 <label class="block font-bold text-slate-700 mb-1">Initial Status</label>
-                                <select name="initial_status" class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-bold text-slate-700">
-                                    <option value="Received" <?= ($editJob && $editJob['status'] === 'Received') ? 'selected' : '' ?>>Received (At Counter)</option>
-                                    <option value="In Progress" <?= ($editJob && $editJob['status'] === 'In Progress') ? 'selected' : '' ?>>In Progress</option>
-                                    <option value="Ready" <?= ($editJob && $editJob['status'] === 'Ready') ? 'selected' : '' ?>>Ready</option>
-                                    <option value="Delivered" <?= ($editJob && $editJob['status'] === 'Delivered') ? 'selected' : '' ?>>Delivered</option>
+                                <select name="initial_status"
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-bold text-slate-700">
+                                    <option value="Received"
+                                        <?= ($editJob && $editJob['status'] === 'Received') ? 'selected' : '' ?>>
+                                        Received (At Counter)</option>
+                                    <option value="In Progress"
+                                        <?= ($editJob && $editJob['status'] === 'In Progress') ? 'selected' : '' ?>>In
+                                        Progress</option>
+                                    <option value="Ready"
+                                        <?= ($editJob && $editJob['status'] === 'Ready') ? 'selected' : '' ?>>Ready
+                                    </option>
+                                    <option value="Delivered"
+                                        <?= ($editJob && $editJob['status'] === 'Delivered') ? 'selected' : '' ?>>
+                                        Delivered</option>
                                 </select>
                             </div>
                         </div>
 
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
-                                <label class="block font-bold text-slate-700 mb-1">Intake Date <span class="text-red-500">*</span></label>
-                                <input type="date" name="intake_date" required 
-                                       value="<?= $editJob ? $editJob['intake_date'] : date('Y-m-d') ?>"
-                                       class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                <label class="block font-bold text-slate-700 mb-1">Intake Date <span
+                                        class="text-red-500">*</span></label>
+                                <input type="date" name="intake_date" required
+                                    value="<?= $editJob ? $editJob['intake_date'] : date('Y-m-d') ?>"
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                             </div>
                             <div>
                                 <label class="block font-bold text-slate-700 mb-1">Expected Completion Date</label>
-                                <input type="date" name="expected_date" 
-                                       value="<?= $editJob ? $editJob['expected_date'] : date('Y-m-d', strtotime('+1 day')) ?>"
-                                       class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                <input type="date" name="expected_date"
+                                    value="<?= $editJob ? $editJob['expected_date'] : date('Y-m-d', strtotime('+1 day')) ?>"
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                             </div>
                         </div>
                     </div>
@@ -545,10 +914,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                             <span>4. Repair Service &amp; Labor</span>
                         </div>
                         <div class="flex items-center gap-1.5">
-                            <span class="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-200 font-extrabold text-[9px] border border-emerald-400/30">
+                            <span
+                                class="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-200 font-extrabold text-[9px] border border-emerald-400/30">
                                 Max 3 Services
                             </span>
-                            <a href="repair_services.php" target="_blank" class="px-2 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white font-extrabold text-[10px]">
+                            <a href="repair_services.php" target="_blank"
+                                class="px-2 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white font-extrabold text-[10px]">
                                 + New Service
                             </a>
                         </div>
@@ -556,15 +927,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                     <div class="p-4 space-y-3 text-xs">
 
                         <!-- Info note -->
-                        <div class="flex items-start gap-2 p-2.5 bg-blue-50 rounded-xl border border-blue-200/80 text-[11px] text-blue-800">
+                        <div
+                            class="flex items-start gap-2 p-2.5 bg-blue-50 rounded-xl border border-blue-200/80 text-[11px] text-blue-800">
                             <i data-lucide="info" class="w-3.5 h-3.5 text-blue-500 shrink-0 mt-0.5"></i>
-                            <span>Ilaa <strong>3 adeeg</strong> ayaad ku dari kartaa shaqada dayactirka kasta (tusaale: Screen Replace, Back Glass, Speaker Replace). Qiimaha adeegyada dhammaantood waa la uruursan doonaa oo wadarta loogu xisaabin doonaa.</span>
+                            <span>Ilaa <strong>3 adeeg</strong> ayaad ku dari kartaa shaqada dayactirka kasta (tusaale:
+                                Screen Replace, Back Glass, Speaker Replace). Qiimaha adeegyada dhammaantood waa la
+                                uruursan doonaa oo wadarta loogu xisaabin doonaa.</span>
                         </div>
 
                         <!-- Service Rows Table -->
                         <div class="border border-slate-200 rounded-xl overflow-hidden">
                             <table class="w-full text-left text-xs">
-                                <thead class="bg-slate-50 text-slate-500 text-[10px] uppercase font-black border-b border-slate-200">
+                                <thead
+                                    class="bg-slate-50 text-slate-500 text-[10px] uppercase font-black border-b border-slate-200">
                                     <tr>
                                         <th class="py-2 px-3">#</th>
                                         <th class="py-2 px-3">Service / Description</th>
@@ -578,25 +953,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                                         <td class="py-2 px-3 font-black text-slate-400">1</td>
                                         <td class="py-2 px-3">
                                             <div class="flex items-center gap-2">
-                                                <select onchange="onServiceDropChange(this, 1)" class="w-36 shrink-0 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs" title="Pick from catalog">
+                                                <select onchange="onServiceDropChange(this, 1)"
+                                                    class="w-36 shrink-0 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs"
+                                                    title="Pick from catalog">
                                                     <option value="0" data-cost="0.00">-- Catalog --</option>
                                                     <?php foreach ($services as $s): ?>
-                                                        <option value="<?= $s['id'] ?>" data-name="<?= htmlspecialchars($s['name']) ?>" data-cost="<?= $s['labor_cost'] ?>" <?= ($editJob && $editJob['service_id'] == $s['id']) ? 'selected' : '' ?>>
-                                                            <?= htmlspecialchars($s['name']) ?>
-                                                        </option>
+                                                    <option value="<?= $s['id'] ?>"
+                                                        data-name="<?= htmlspecialchars($s['name']) ?>"
+                                                        data-cost="<?= $s['labor_cost'] ?>"
+                                                        <?= ($editJob && $editJob['service_id'] == $s['id']) ? 'selected' : '' ?>>
+                                                        <?= htmlspecialchars($s['name']) ?>
+                                                    </option>
                                                     <?php endforeach; ?>
                                                 </select>
                                                 <input type="text" name="services[0][name]" id="svc-name-1"
-                                                       value="<?= $editJob ? htmlspecialchars($editJob['service_name']) : '' ?>"
-                                                       placeholder="e.g. Screen Replacement"
-                                                       class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                                    value="<?= $editJob ? htmlspecialchars($editJob['service_name']) : '' ?>"
+                                                    placeholder="e.g. Screen Replacement"
+                                                    class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                                             </div>
                                         </td>
                                         <td class="py-2 px-3">
-                                            <input type="number" step="0.01" min="0" name="services[0][cost]" id="svc-cost-1"
-                                                   value="<?= $editJob ? number_format($editJob['service_cost'], 2, '.', '') : '0.00' ?>"
-                                                   oninput="recalculateTotals()"
-                                                   class="w-full px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs font-black text-right text-slate-800">
+                                            <input type="number" step="0.01" min="0" name="services[0][cost]"
+                                                id="svc-cost-1"
+                                                value="<?= $editJob ? number_format($editJob['service_cost'], 2, '.', '') : '0.00' ?>"
+                                                oninput="recalculateTotals()"
+                                                class="w-full px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs font-black text-right text-slate-800">
                                         </td>
                                         <td class="py-2 px-2 text-center text-slate-300">—</td>
                                     </tr>
@@ -606,26 +987,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                                         <td class="py-2 px-3 font-black text-slate-400">2</td>
                                         <td class="py-2 px-3">
                                             <div class="flex items-center gap-2">
-                                                <select onchange="onServiceDropChange(this, 2)" class="w-36 shrink-0 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs" title="Pick from catalog">
+                                                <select onchange="onServiceDropChange(this, 2)"
+                                                    class="w-36 shrink-0 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs"
+                                                    title="Pick from catalog">
                                                     <option value="0" data-cost="0.00">-- Catalog --</option>
                                                     <?php foreach ($services as $s): ?>
-                                                        <option value="<?= $s['id'] ?>" data-name="<?= htmlspecialchars($s['name']) ?>" data-cost="<?= $s['labor_cost'] ?>">
-                                                            <?= htmlspecialchars($s['name']) ?>
-                                                        </option>
+                                                    <option value="<?= $s['id'] ?>"
+                                                        data-name="<?= htmlspecialchars($s['name']) ?>"
+                                                        data-cost="<?= $s['labor_cost'] ?>">
+                                                        <?= htmlspecialchars($s['name']) ?>
+                                                    </option>
                                                     <?php endforeach; ?>
                                                 </select>
                                                 <input type="text" name="services[1][name]" id="svc-name-2"
-                                                       placeholder="e.g. Back Glass Replacement"
-                                                       class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                                    placeholder="e.g. Back Glass Replacement"
+                                                    class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                                             </div>
                                         </td>
                                         <td class="py-2 px-3">
-                                            <input type="number" step="0.01" min="0" name="services[1][cost]" id="svc-cost-2"
-                                                   value="0.00" oninput="recalculateTotals()"
-                                                   class="w-full px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs font-black text-right text-slate-800">
+                                            <input type="number" step="0.01" min="0" name="services[1][cost]"
+                                                id="svc-cost-2" value="0.00" oninput="recalculateTotals()"
+                                                class="w-full px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs font-black text-right text-slate-800">
                                         </td>
                                         <td class="py-2 px-2 text-center">
-                                            <button type="button" onclick="clearServiceRow(2)" class="text-slate-300 hover:text-red-500 transition-colors" title="Clear">
+                                            <button type="button" onclick="clearServiceRow(2)"
+                                                class="text-slate-300 hover:text-red-500 transition-colors"
+                                                title="Clear">
                                                 <i data-lucide="x" class="w-3.5 h-3.5"></i>
                                             </button>
                                         </td>
@@ -636,26 +1023,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                                         <td class="py-2 px-3 font-black text-slate-400">3</td>
                                         <td class="py-2 px-3">
                                             <div class="flex items-center gap-2">
-                                                <select onchange="onServiceDropChange(this, 3)" class="w-36 shrink-0 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs" title="Pick from catalog">
+                                                <select onchange="onServiceDropChange(this, 3)"
+                                                    class="w-36 shrink-0 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs"
+                                                    title="Pick from catalog">
                                                     <option value="0" data-cost="0.00">-- Catalog --</option>
                                                     <?php foreach ($services as $s): ?>
-                                                        <option value="<?= $s['id'] ?>" data-name="<?= htmlspecialchars($s['name']) ?>" data-cost="<?= $s['labor_cost'] ?>">
-                                                            <?= htmlspecialchars($s['name']) ?>
-                                                        </option>
+                                                    <option value="<?= $s['id'] ?>"
+                                                        data-name="<?= htmlspecialchars($s['name']) ?>"
+                                                        data-cost="<?= $s['labor_cost'] ?>">
+                                                        <?= htmlspecialchars($s['name']) ?>
+                                                    </option>
                                                     <?php endforeach; ?>
                                                 </select>
                                                 <input type="text" name="services[2][name]" id="svc-name-3"
-                                                       placeholder="e.g. Speaker Replacement"
-                                                       class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                                    placeholder="e.g. Speaker Replacement"
+                                                    class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                                             </div>
                                         </td>
                                         <td class="py-2 px-3">
-                                            <input type="number" step="0.01" min="0" name="services[2][cost]" id="svc-cost-3"
-                                                   value="0.00" oninput="recalculateTotals()"
-                                                   class="w-full px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs font-black text-right text-slate-800">
+                                            <input type="number" step="0.01" min="0" name="services[2][cost]"
+                                                id="svc-cost-3" value="0.00" oninput="recalculateTotals()"
+                                                class="w-full px-2 py-1.5 rounded-lg border border-slate-200 focus:border-[#c00000] outline-none text-xs font-black text-right text-slate-800">
                                         </td>
                                         <td class="py-2 px-2 text-center">
-                                            <button type="button" onclick="clearServiceRow(3)" class="text-slate-300 hover:text-red-500 transition-colors" title="Clear">
+                                            <button type="button" onclick="clearServiceRow(3)"
+                                                class="text-slate-300 hover:text-red-500 transition-colors"
+                                                title="Clear">
                                                 <i data-lucide="x" class="w-3.5 h-3.5"></i>
                                             </button>
                                         </td>
@@ -663,18 +1056,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                                 </tbody>
                                 <tfoot>
                                     <tr class="bg-slate-50 border-t border-slate-200">
-                                        <td colspan="2" class="py-2 px-3 text-right font-black text-slate-700 text-[11px] uppercase tracking-wide">
+                                        <td colspan="2"
+                                            class="py-2 px-3 text-right font-black text-slate-700 text-[11px] uppercase tracking-wide">
                                             Total Services Cost:
                                         </td>
-                                        <td class="py-2 px-3 text-right font-black text-emerald-700" id="services-total-display">$0.00</td>
+                                        <td class="py-2 px-3 text-right font-black text-emerald-700"
+                                            id="services-total-display">$0.00</td>
                                         <td></td>
                                     </tr>
                                 </tfoot>
                             </table>
                         </div>
                         <!-- Hidden field to store combined service info for backend -->
-                        <input type="hidden" name="service_cost" id="service-cost-input" value="<?= $editJob ? number_format($editJob['service_cost'], 2, '.', '') : '0.00' ?>">
-                        <input type="hidden" name="custom_service_desc" id="custom-service-desc" value="<?= $editJob ? htmlspecialchars($editJob['service_name']) : '' ?>">
+                        <input type="hidden" name="service_cost" id="service-cost-input"
+                            value="<?= $editJob ? number_format($editJob['service_cost'], 2, '.', '') : '0.00' ?>">
+                        <input type="hidden" name="custom_service_desc" id="custom-service-desc"
+                            value="<?= $editJob ? htmlspecialchars($editJob['service_name']) : '' ?>">
                         <input type="hidden" name="service_id" value="0">
                         <span class="text-[10px] text-emerald-600 font-bold flex items-center gap-1">
                             <i data-lucide="trending-up" class="w-3 h-3"></i>
@@ -696,17 +1093,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                     </div>
                     <div class="p-4 space-y-3 text-xs">
                         <div>
-                            <label class="block font-bold text-slate-700 mb-1">Search Inventory Part (by Name or SKU)</label>
+                            <label class="block font-bold text-slate-700 mb-1">Search Inventory Part (by Name or
+                                SKU)</label>
                             <div class="relative">
-                                <div class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
+                                <div
+                                    class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
                                     <i data-lucide="search" class="w-4 h-4"></i>
                                 </div>
-                                <select id="product-picker" onchange="onPartPicked(this)" class="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
+                                <select id="product-picker" onchange="onPartPicked(this)"
+                                    class="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs">
                                     <option value="">Type part name, barcode, or SKU...</option>
                                     <?php foreach ($inventoryProducts as $p): ?>
-                                        <option value="<?= $p['id'] ?>" data-name="<?= htmlspecialchars($p['name']) ?>" data-price="<?= $p['retail_price'] ?>" data-stock="<?= $p['stock_qty'] ?>">
-                                            <?= htmlspecialchars($p['name']) ?> - $<?= number_format($p['retail_price'], 2) ?> (Stock: <?= $p['stock_qty'] ?>)
-                                        </option>
+                                    <option value="<?= $p['id'] ?>" data-name="<?= htmlspecialchars($p['name']) ?>"
+                                        data-price="<?= $p['retail_price'] ?>" data-stock="<?= $p['stock_qty'] ?>">
+                                        <?= htmlspecialchars($p['name']) ?> -
+                                        $<?= number_format($p['retail_price'], 2) ?> (Stock: <?= $p['stock_qty'] ?>)
+                                    </option>
                                     <?php endforeach; ?>
                                 </select>
                             </div>
@@ -715,7 +1117,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                         <!-- Dynamic Parts Table -->
                         <div class="border border-slate-200 rounded-xl overflow-hidden">
                             <table class="w-full text-left text-xs" id="parts-table">
-                                <thead class="bg-slate-50 text-slate-500 text-[10px] uppercase font-bold border-b border-slate-200">
+                                <thead
+                                    class="bg-slate-50 text-slate-500 text-[10px] uppercase font-bold border-b border-slate-200">
                                     <tr>
                                         <th class="py-2 px-3">Part Name</th>
                                         <th class="py-2 px-3 w-16 text-center">Qty</th>
@@ -735,36 +1138,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                         </div>
 
                         <div class="text-right pt-1">
-                            <input type="hidden" name="parts_total_cost" id="parts-total-cost" value="<?= $editJob ? $editJob['parts_cost'] : '0.00' ?>">
+                            <input type="hidden" name="parts_total_cost" id="parts-total-cost"
+                                value="<?= $editJob ? $editJob['parts_cost'] : '0.00' ?>">
                             <span class="text-xs font-bold text-slate-600">Total Parts Cost: </span>
-                            <span id="parts-total-display" class="font-black text-red-600 text-xs">$<?= $editJob ? number_format($editJob['parts_cost'], 2) : '0.00' ?></span>
+                            <span id="parts-total-display"
+                                class="font-black text-red-600 text-xs">$<?= $editJob ? number_format($editJob['parts_cost'], 2) : '0.00' ?></span>
                         </div>
                     </div>
                 </div>
 
                 <!-- ── 6. Billing & Customer Balance ── -->
                 <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
-                    <div class="bg-[#c00000] text-white px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wide">
+                    <div
+                        class="bg-[#c00000] text-white px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wide">
                         <i data-lucide="receipt" class="w-4 h-4"></i>
                         <span>6. Billing &amp; Customer Balance</span>
                     </div>
                     <div class="p-4 space-y-3 text-xs">
-                        
+
                         <!-- Technician Cost Box (Green) -->
-                        <div class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200/80 flex items-center justify-between gap-3">
+                        <div
+                            class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200/80 flex items-center justify-between gap-3">
                             <div>
                                 <span class="font-extrabold text-emerald-800 text-xs flex items-center gap-1.5">
                                     <i data-lucide="user-check" class="w-3.5 h-3.5 text-emerald-600"></i>
                                     <span>Technician Cost ($):</span>
                                 </span>
-                                <span class="text-[10px] text-emerald-600/90 font-medium block">Lacagta teknishaanka — kuma jirto biilka macmiilka; waxaa laga jari doonaa faa'iidada.</span>
+                                <span class="text-[10px] text-emerald-600/90 font-medium block">Lacagta teknishaanka —
+                                    kuma jirto biilka macmiilka; waxaa laga jari doonaa faa'iidada.</span>
                             </div>
                             <div class="flex items-center gap-1.5 w-32">
                                 <span class="font-bold text-emerald-800">$</span>
                                 <input type="number" step="0.01" min="0" name="technician_cost" id="tech-cost-input"
-                                       value="<?= $editJob ? number_format($editJob['technician_cost'], 2, '.', '') : '0.00' ?>"
-                                       oninput="recalculateTotals()"
-                                       class="w-full px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white font-black text-emerald-700 text-right outline-none text-xs">
+                                    value="<?= $editJob ? number_format($editJob['technician_cost'], 2, '.', '') : '0.00' ?>"
+                                    oninput="recalculateTotals()"
+                                    class="w-full px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white font-black text-emerald-700 text-right outline-none text-xs">
                             </div>
                         </div>
 
@@ -785,20 +1193,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                             <div class="flex items-center justify-between pt-1">
                                 <span class="font-bold text-slate-700">Discount ($):</span>
                                 <input type="number" step="0.01" min="0" name="discount" id="discount-input"
-                                       value="<?= $editJob ? number_format($editJob['discount'], 2, '.', '') : '0.00' ?>"
-                                       oninput="recalculateTotals()"
-                                       class="w-24 px-2 py-1 rounded-lg border border-slate-200 text-right font-bold text-xs outline-none">
+                                    value="<?= $editJob ? number_format($editJob['discount'], 2, '.', '') : '0.00' ?>"
+                                    oninput="recalculateTotals()"
+                                    class="w-24 px-2 py-1 rounded-lg border border-slate-200 text-right font-bold text-xs outline-none">
                             </div>
                         </div>
 
                         <!-- Grand Total Customer Bill -->
-                        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between">
-                            <span class="font-black text-slate-800 text-xs uppercase tracking-tight">Total Customer Bill (Net Price):</span>
-                            <span id="grand-total-display" class="font-black text-[#c00000] text-xl tracking-tight">$0.00</span>
+                        <div
+                            class="p-3 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between">
+                            <span class="font-black text-slate-800 text-xs uppercase tracking-tight">Total Customer Bill
+                                (Net Price):</span>
+                            <span id="grand-total-display"
+                                class="font-black text-[#c00000] text-xl tracking-tight">$0.00</span>
                         </div>
 
                         <!-- Estimated Store Profit Box -->
-                        <div class="p-2.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200/80 flex items-center justify-between text-xs">
+                        <div
+                            class="p-2.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200/80 flex items-center justify-between text-xs">
                             <span class="font-bold flex items-center gap-1.5">
                                 <i data-lucide="trending-up" class="w-3.5 h-3.5 text-emerald-600"></i>
                                 <span>Estimated Store Profit:</span>
@@ -811,27 +1223,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_repair_job'])) {
                             <div>
                                 <label class="block font-bold text-slate-700 mb-1">Amount Paid Now ($)</label>
                                 <input type="number" step="0.01" min="0" name="paid_amount" id="paid-amount-input"
-                                       value="<?= $editJob ? number_format($editJob['paid_amount'], 2, '.', '') : '0.00' ?>"
-                                       class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-bold text-slate-900">
+                                    max="0.00"
+                                    <?= $editJob ? 'readonly' : '' ?>
+                                    value="<?= htmlspecialchars($formPaidAmount, ENT_QUOTES, 'UTF-8') ?>"
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-bold text-slate-900">
+                                <p class="mt-1 text-[11px] font-bold text-slate-600">
+                                    Balance Due: <span id="balance-due-display" class="text-red-600">$0.00</span>
+                                </p>
+                                <p id="repair-paid-total-warning" class="hidden mt-1 text-[11px] font-bold text-red-700">
+                                    Repair total cannot be below posted payments. Process a refund separately first.
+                                </p>
                             </div>
                             <div>
                                 <label class="block font-bold text-slate-700 mb-1">Payment Method</label>
-                                <select name="payment_method" class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-bold text-slate-700">
-                                    <option value="Cash" <?= ($editJob && $editJob['payment_method'] === 'Cash') ? 'selected' : '' ?>>Cash</option>
-                                    <option value="Zaad Services" <?= ($editJob && $editJob['payment_method'] === 'Zaad Services') ? 'selected' : '' ?>>Zaad Services</option>
-                                    <option value="E-Dahab" <?= ($editJob && $editJob['payment_method'] === 'E-Dahab') ? 'selected' : '' ?>>E-Dahab</option>
-                                    <option value="Bank Transfer" <?= ($editJob && $editJob['payment_method'] === 'Bank Transfer') ? 'selected' : '' ?>>Bank Transfer</option>
+                                <select name="payment_method" id="repair-payment-method"
+                                    <?= $editJob ? 'disabled' : '' ?>
+                                    class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-bold text-slate-700">
+                                    <option value="Cash" <?= $formPaymentMethod === 'Cash' ? 'selected' : '' ?>>
+                                        Cash</option>
+                                    <option value="Zaad Services" <?= $formPaymentMethod === 'Zaad Services' ? 'selected' : '' ?>>
+                                        Zaad Services</option>
+                                    <option value="E-Dahab" <?= $formPaymentMethod === 'E-Dahab' ? 'selected' : '' ?>>
+                                        E-Dahab</option>
+                                    <option value="Bank Transfer" <?= $formPaymentMethod === 'Bank Transfer' ? 'selected' : '' ?>>
+                                        Bank Transfer</option>
                                 </select>
+                                <div id="repair-reference-container" class="<?= $formPaymentMethod === 'Cash' ? 'hidden' : '' ?> mt-2">
+                                    <label for="repair-payment-reference" class="block font-bold text-slate-700 mb-1">
+                                        Transaction Reference
+                                    </label>
+                                    <input type="text" id="repair-payment-reference" name="reference_no" maxlength="60"
+                                        <?= $editJob ? 'disabled' : '' ?>
+                                        value="<?= htmlspecialchars($formPaymentReference, ENT_QUOTES, 'UTF-8') ?>"
+                                        class="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-[#c00000] outline-none text-xs font-bold text-slate-700">
+                                </div>
                             </div>
                         </div>
 
                         <!-- Action Buttons matching Screenshot 4 -->
                         <div class="pt-3 flex items-center gap-3">
-                            <button type="submit" class="flex-1 py-3 px-4 rounded-xl bg-[#c00000] hover:bg-red-700 text-white font-bold text-xs tracking-wide shadow-md shadow-red-900/30 flex items-center justify-center gap-2 transition-all cursor-pointer">
+                            <button type="submit"
+                                class="flex-1 py-3 px-4 rounded-xl bg-[#c00000] hover:bg-red-700 text-white font-bold text-xs tracking-wide shadow-md shadow-red-900/30 flex items-center justify-center gap-2 transition-all cursor-pointer">
                                 <i data-lucide="check" class="w-4 h-4"></i>
                                 <span><?= $editJob ? 'Update Repair &amp; Print Ticket' : 'Register Repair &amp; Print Ticket' ?></span>
                             </button>
-                            <a href="repairs.php" class="px-5 py-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 font-bold text-xs transition-colors">
+                            <a href="repairs.php"
+                                class="px-5 py-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 font-bold text-xs transition-colors">
                                 Cancel
                             </a>
                         </div>
@@ -882,7 +1319,10 @@ function openNewCustomerQuickModal() {
 
 function onServiceDropChange(select, rowNum) {
     const opt = select.options[select.selectedIndex];
-    if (!opt || opt.value == 0) { clearServiceRow(rowNum); return; }
+    if (!opt || opt.value == 0) {
+        clearServiceRow(rowNum);
+        return;
+    }
     const cost = parseFloat(opt.getAttribute('data-cost') || 0);
     const name = opt.getAttribute('data-name') || '';
     document.getElementById('svc-name-' + rowNum).value = name;
@@ -1040,16 +1480,39 @@ function recalculateTotals() {
     const paidInput = document.getElementById('paid-amount-input');
     if (!paidInput.dataset.touched) {
         paidInput.value = grandTotal.toFixed(2);
+    } else if (!paidInput.readOnly && (parseFloat(paidInput.value) || 0) > grandTotal) {
+        paidInput.value = grandTotal.toFixed(2);
     }
+    paidInput.max = grandTotal.toFixed(2);
+    const paidNow = Math.max(0, parseFloat(paidInput.value) || 0);
+    document.getElementById('balance-due-display').textContent =
+        '$' + Math.max(0, grandTotal - paidNow).toFixed(2);
+    const paymentWarning = document.getElementById('repair-paid-total-warning');
+    const paidExceedsTotal = paidInput.readOnly && paidNow > grandTotal;
+    paymentWarning.classList.toggle('hidden', !paidExceedsTotal);
+    updateRepairPaymentReference();
+}
+
+function updateRepairPaymentReference() {
+    const paymentMethod = document.getElementById('repair-payment-method').value;
+    const referenceInput = document.getElementById('repair-payment-reference');
+    const referenceContainer = document.getElementById('repair-reference-container');
+    const hasPayment = (parseFloat(document.getElementById('paid-amount-input').value) || 0) > 0;
+    const requiresReference = paymentMethod !== 'Cash';
+
+    referenceContainer.classList.toggle('hidden', !requiresReference);
+    referenceInput.required = requiresReference && hasPayment;
 }
 
 document.addEventListener('DOMContentLoaded', function() {
     const paidInput = document.getElementById('paid-amount-input');
-    <?php if ($editJob): ?>
+    document.getElementById('repair-payment-method').addEventListener('change', updateRepairPaymentReference);
+    <?php if ($editJob || $_SERVER['REQUEST_METHOD'] === 'POST'): ?>
     paidInput.dataset.touched = 'true';
     <?php endif; ?>
     paidInput.addEventListener('input', function() {
         this.dataset.touched = 'true';
+        recalculateTotals();
     });
     if (partsList.length > 0) {
         renderPartsTable();

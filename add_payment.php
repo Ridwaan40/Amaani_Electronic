@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/sidebar.php';
+require_once __DIR__ . '/backend/RepairPaymentService.php';
 
 function safeRedirect($url) {
     if (!headers_sent()) {
@@ -93,11 +94,46 @@ foreach ($paymentMethods as $paymentMethod) {
 }
 
 $prefillCustId = intval($_GET['customer_id'] ?? $_POST['customer_id'] ?? 0);
+$prefillRepairJobId = intval($_GET['repair_job_id'] ?? $_POST['repair_job_id'] ?? 0);
 $prefillCust = null;
 if ($prefillCustId > 0) {
     foreach ($allCustomers as $c) {
         if (intval($c['id']) === $prefillCustId) {
             $prefillCust = $c;
+            break;
+        }
+    }
+}
+$unpaidRepairJobs = $pdo->query(
+    "SELECT id, customer_id, job_no, device_name, due_amount FROM ("
+    . "SELECT j.id, j.customer_id, j.job_no, j.device_name, "
+    . "GREATEST(0, GREATEST(0, j.service_price - j.discount_amount + COALESCE(parts.parts_amount, 0)) "
+    . "- COALESCE(payments.paid_amount, 0)) AS due_amount "
+    . "FROM repair_jobs j "
+    . "LEFT JOIN ("
+    . "SELECT repair_job_id, SUM(line_total) AS parts_amount FROM repair_job_parts "
+    . "WHERE status = 'attached' AND charge_mode = 'billed' GROUP BY repair_job_id"
+    . ") parts ON parts.repair_job_id = j.id "
+    . "LEFT JOIN ("
+    . "SELECT repair_job_id, SUM(CASE WHEN direction = 'in' THEN amount + discount_amount "
+    . "WHEN direction = 'out' THEN -amount ELSE 0 END) AS paid_amount "
+    . "FROM customer_payments WHERE repair_job_id IS NOT NULL AND status = 'posted' GROUP BY repair_job_id"
+    . ") payments ON payments.repair_job_id = j.id "
+    . "WHERE j.status <> 'cancelled'"
+    . ") unpaid_repairs "
+    . "WHERE due_amount > 0.001 "
+    . "ORDER BY id DESC"
+)->fetchAll(PDO::FETCH_ASSOC);
+if ($prefillCustId <= 0 && $prefillRepairJobId > 0) {
+    foreach ($unpaidRepairJobs as $rj) {
+        if ((int) $rj['id'] === $prefillRepairJobId) {
+            $prefillCustId = (int) $rj['customer_id'];
+            foreach ($allCustomers as $c) {
+                if ((int) $c['id'] === $prefillCustId) {
+                    $prefillCust = $c;
+                    break;
+                }
+            }
             break;
         }
     }
@@ -179,7 +215,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
 
     if ($errorMsg === '') {
         try {
+            $selectedRepairJobId = intval($_POST['repair_job_id'] ?? 0);
             $pdo->beginTransaction();
+
+            if ($selectedRepairJobId > 0) {
+                $repairCustQuery = $pdo->prepare(
+                    "SELECT customer_id FROM repair_jobs WHERE id = ? AND status <> 'cancelled' LIMIT 1"
+                );
+                $repairCustQuery->execute([$selectedRepairJobId]);
+                $repairCustomerId = (int) $repairCustQuery->fetchColumn();
+                if ($repairCustomerId <= 0) {
+                    throw new InvalidArgumentException('The selected repair job was not found or is cancelled.');
+                }
+                if ($repairCustomerId !== $customerId) {
+                    throw new InvalidArgumentException('The selected repair job does not belong to this customer.');
+                }
+
+                RepairPaymentService::postDuePayment(
+                    $pdo,
+                    $selectedRepairJobId,
+                    $branchId,
+                    $userId,
+                    $paymentDate->format('Y-m-d'),
+                    $payMethod,
+                    $referenceNo,
+                    $paidCents,
+                    $discountCents
+                );
+                $pdo->commit();
+                safeRedirect("payments.php?success=1");
+            }
 
             $customerStmt = $pdo->prepare(
                 "SELECT name, current_balance FROM customers WHERE id = ? AND deleted_at IS NULL FOR UPDATE"
@@ -460,6 +525,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
                 </div>
             </div>
 
+            <!-- Optional Repair Job Link -->
+            <div id="repair-job-field" class="hidden">
+                <label for="repair_job_id" class="block text-xs font-bold text-slate-700 mb-1.5">
+                    Apply to Repair Job <span class="text-slate-400 font-normal">(Optional)</span>
+                </label>
+                <select name="repair_job_id" id="repair_job_id" onchange="onRepairJobChange(this)"
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-red-600 outline-none transition-all cursor-pointer">
+                    <option value="">General Customer Balance (No specific repair)</option>
+                </select>
+                <p class="mt-1 text-[11px] text-slate-500">Select a repair job to mark that repair's due balance as paid across repair reports.</p>
+            </div>
+
             <!-- Row 2: Previous Balance & Discount -->
             <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div>
@@ -585,12 +662,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_payment'])) {
 document.getElementById('paymentForm')?.addEventListener('submit', () => {
     window.clearLazyListCache('customers');
     window.clearLazyListCache('payments');
+    window.clearLazyListCache('repairs');
     window.clearLazyListCache('customer_balance_report');
     window.clearLazyListCache('customer_history_settlements');
     window.clearLazyListCache('financial_accounts');
     window.clearLazyListCache('bank_statements');
 });
 const customerData = <?= json_encode($allCustomers, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+const unpaidRepairJobs = <?= json_encode($unpaidRepairJobs, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+const prefillRepairJobId = <?= (int) $prefillRepairJobId ?>;
+
+function populateRepairJobOptions(customerId) {
+    const wrap = document.getElementById('repair-job-field');
+    const select = document.getElementById('repair_job_id');
+    const matching = unpaidRepairJobs.filter(r => String(r.customer_id) === String(customerId));
+    select.innerHTML = '<option value="">General Customer Balance (No specific repair)</option>';
+    if (!customerId || matching.length === 0) {
+        wrap.classList.add('hidden');
+        return;
+    }
+    matching.forEach(r => {
+        const opt = document.createElement('option');
+        opt.value = String(r.id);
+        opt.dataset.due = Number(r.due_amount || 0).toFixed(2);
+        opt.textContent = `${r.job_no} — ${r.device_name || 'Device'} (Due: $${Number(r.due_amount || 0).toFixed(2)})`;
+        if (prefillRepairJobId && Number(r.id) === prefillRepairJobId) {
+            opt.selected = true;
+        }
+        select.appendChild(opt);
+    });
+    wrap.classList.remove('hidden');
+}
+
+function onRepairJobChange(select) {
+    const opt = select.options[select.selectedIndex];
+    if (opt && opt.dataset.due) {
+        const due = parseFloat(opt.dataset.due) || 0;
+        const prev = parseFloat(document.getElementById('previous_balance').value) || 0;
+        document.getElementById('paid_amount').value = Math.min(due, prev).toFixed(2);
+        calculateBalance();
+    }
+}
 
 function onCustomerChange(select) {
     const option = select.options[select.selectedIndex];
@@ -605,6 +717,7 @@ function onCustomerChange(select) {
         document.getElementById('selected_customer_phone').value = '';
         document.getElementById('previous_balance').value = '0.00';
     }
+    populateRepairJobOptions(customerId);
     calculateBalance();
 }
 

@@ -60,6 +60,7 @@ $total = (int) $countQuery->fetchColumn();
 
 $rowsQuery = $lazyListPdo->prepare(
     'SELECT j.*, j.job_no AS job_number, c.name AS customer_name, c.phone AS customer_phone, '
+    . 'c.current_balance AS customer_balance, '
     . 'j.device_name AS device_model, t.full_name AS technician_name, '
     . 'j.service_description AS service_name, '
     . 'GREATEST(0, j.service_price - j.discount_amount + COALESCE(parts.parts_amount, 0)) AS total_amount, '

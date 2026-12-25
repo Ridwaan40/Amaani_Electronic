@@ -67,7 +67,7 @@ if (usesErpSchema()) {
                r.service_price AS service_cost,
                COALESCE((SELECT SUM(rjp.line_total) FROM repair_job_parts rjp WHERE rjp.repair_job_id = r.id AND rjp.status = 'attached' AND rjp.charge_mode = 'billed'), 0) AS parts_cost,
                r.discount_amount AS discount,
-               COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted' AND cp.direction = 'in'), 0) AS paid_amount,
+               COALESCE((SELECT SUM(CASE WHEN cp.direction = 'in' THEN cp.amount + cp.discount_amount WHEN cp.direction = 'out' THEN -cp.amount ELSE 0 END) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted'), 0) AS paid_amount,
                CASE r.status
                    WHEN 'received' THEN 'Received'
                    WHEN 'in_progress' THEN 'In Progress'

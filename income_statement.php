@@ -201,7 +201,7 @@ if ($isFiltered) {
                 r.technician_cost,
                 r.discount_amount,
                 COALESCE(SUM(CASE WHEN rjp.status = 'attached' AND rjp.charge_mode = 'billed' THEN rjp.line_total ELSE 0 END), 0) AS parts_cost,
-                COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted' AND cp.direction = 'in'), 0) AS paid_amount
+                COALESCE((SELECT SUM(CASE WHEN cp.direction = 'in' THEN cp.amount + cp.discount_amount WHEN cp.direction = 'out' THEN -cp.amount ELSE 0 END) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted'), 0) AS paid_amount
             FROM repair_jobs r
             LEFT JOIN branches b ON b.id = r.branch_id
             LEFT JOIN repair_job_parts rjp ON rjp.repair_job_id = r.id
@@ -228,7 +228,7 @@ if ($isFiltered) {
             }
         }
         $rpPayStmt = $pdo->prepare("
-            SELECT cp.amount, COALESCE(pm.name, 'Cash On Hand') AS payment_method
+            SELECT cp.amount, cp.purpose, COALESCE(pm.name, 'Cash On Hand') AS payment_method
             FROM customer_payments cp
             INNER JOIN repair_jobs r ON r.id = cp.repair_job_id
             LEFT JOIN branches b ON b.id = r.branch_id
@@ -245,7 +245,9 @@ if ($isFiltered) {
             if ($amt > 0) {
                 $ch = normalizeReportChannel($rpPay['payment_method'] ?? '');
                 $repairChannels[$ch] += $amt;
-                if ($ch === 'Bank Account') $bankInflowPeriod += $amt;
+                if ($ch === 'Bank Account' && ($rpPay['purpose'] ?? '') !== 'debt_collection') {
+                    $bankInflowPeriod += $amt;
+                }
             }
         }
 
@@ -349,7 +351,7 @@ if ($isFiltered) {
             SELECT COALESCE(SUM(GREATEST(0,
                 r.service_price + COALESCE((SELECT SUM(rjp.line_total) FROM repair_job_parts rjp WHERE rjp.repair_job_id = r.id AND rjp.status = 'attached' AND rjp.charge_mode = 'billed'), 0)
                 - r.discount_amount
-                - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted' AND cp.direction = 'in'), 0)
+                - COALESCE((SELECT SUM(CASE WHEN cp.direction = 'in' THEN cp.amount + cp.discount_amount WHEN cp.direction = 'out' THEN -cp.amount ELSE 0 END) FROM customer_payments cp WHERE cp.repair_job_id = r.id AND cp.status = 'posted'), 0)
             )), 0)
             FROM repair_jobs r
             WHERE r.status != 'cancelled'
